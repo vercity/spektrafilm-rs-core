@@ -12,14 +12,23 @@ pub(super) const RAM_LIMIT: usize = 32 << 20;
 trait Scratch: Read + Write + Seek {}
 impl<T: Read + Write + Seek> Scratch for T {}
 
-fn save(data: &[Scalar]) -> Result<Box<dyn Scratch>> {
+fn save(data: &[Scalar], scratch_dir: Option<&Path>) -> Result<Box<dyn Scratch>> {
     let n = std::mem::size_of_val(data);
     let mut storage: Box<dyn Scratch> = if n <= RAM_LIMIT {
         Box::new(Cursor::new(Vec::with_capacity(n)))
     } else {
         use std::os::unix::fs::OpenOptionsExt;
         static NEXT: AtomicU64 = AtomicU64::new(0);
-        let dir = std::env::temp_dir();
+        // Android apps cannot write to the shell temp directory. Never fall
+        // back to it, even if a non-JNI caller omits the app cache path.
+        #[cfg(target_os = "android")]
+        let dir = scratch_dir
+            .filter(|p| p.is_absolute())
+            .context("missing absolute scratch directory")?;
+        #[cfg(not(target_os = "android"))]
+        let dir = scratch_dir
+            .map(Path::to_path_buf)
+            .unwrap_or_else(std::env::temp_dir);
         let file = loop {
             let name = dir.join(format!(
                 ".gilt-{}-{}",
@@ -116,6 +125,7 @@ pub(super) fn render(
     rows: usize,
     reference: &ColorReference,
     mut cache: Option<&mut density::Request>,
+    scratch_dir: Option<&Path>,
 ) -> Result<ImageBuf> {
     #[cfg(all(feature = "stage2a-audit", not(target_os = "ios")))]
     let rows = std::env::var("GILT_AUDIT_STRIP_ROWS")
@@ -151,10 +161,10 @@ pub(super) fn render(
     }
     let (w, h) = (image.width, image.height);
     let mut original = if strength < 1. {
-        let mut source = save(&image.data)?;
+        let mut source = save(&image.data, scratch_dir)?;
         if resize {
             let scaled = geometry(image)?;
-            let aligned = save(&scaled.data)?;
+            let aligned = save(&scaled.data, scratch_dir)?;
             drop(scaled);
             image = ImageBuf::new(w, h);
             load(&mut *source, &mut image.data)?;
@@ -187,11 +197,11 @@ pub(super) fn render(
     } else {
         let (mut density, pitch) = pipeline.strip_expose(image, rows, reference);
         if forked && effects.halation.active {
-            checkpoint = Some(Fork::BeforeHalo(save(&density.data)?));
+            checkpoint = Some(Fork::BeforeHalo(save(&density.data, scratch_dir)?));
         }
         pipeline.strip_develop(&mut density, pitch, rows, reference, true);
         if forked && !effects.halation.active {
-            checkpoint = Some(Fork::BeforeGrain(save(&density.data)?));
+            checkpoint = Some(Fork::BeforeGrain(save(&density.data, scratch_dir)?));
         }
         pipeline.strip_grain(&mut density, pitch, rows, gpu);
         if let Some(c) = cache.as_mut() {
@@ -229,11 +239,11 @@ pub(super) fn render(
             .as_ref()
             .is_some_and(|g| std::mem::size_of_val(g.as_slice()) > RAM_LIMIT)
         {
-            spilled = Some(save(&glare.take().unwrap())?);
+            spilled = Some(save(&glare.take().unwrap(), scratch_dir)?);
         }
         let filtered = match fork {
             Fork::Input(input) => {
-                let filtered = save(&out.data)?;
+                let filtered = save(&out.data, scratch_dir)?;
                 drop(out);
                 out = pipeline.strip_expose(input, rows, reference).0;
                 pipeline.strip_develop(&mut out, pitch, rows, reference, false);
@@ -317,7 +327,14 @@ mod tests {
             let mut values = vec![0.0; n];
             values[0] = from_f32(-0.025);
             values[n - 1] = from_f32(8.125);
-            let mut stored = save(&values).unwrap();
+            let dir = std::env::temp_dir().join(format!("gilt-spill-{}", std::process::id()));
+            if n * std::mem::size_of::<Scalar>() > RAM_LIMIT {
+                assert!(save(&values, Some(&dir)).is_err());
+            }
+            std::fs::create_dir(&dir).unwrap();
+            let mut stored = save(&values, Some(&dir)).unwrap();
+            // File-backed spills are unlinked immediately, even while open.
+            std::fs::remove_dir(&dir).unwrap();
             values.fill(0.0);
             values[n / 2] = -7.0;
             exchange(&mut *stored, &mut values).unwrap();

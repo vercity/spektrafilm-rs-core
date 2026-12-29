@@ -8,6 +8,7 @@ members = [
     "crates/spektrafilm-model",
     "crates/spektrafilm-cli",
     "crates/spektrafilm-gui",
+    "crates/spektrafilm-mobile",
     "crates/spektrafilm-ios",
 ]
 
@@ -18,6 +19,7 @@ license = "GPL-3.0"
 rust-version = "1.85"
 
 [workspace.dependencies]
+spektrafilm-mobile = { path = "crates/spektrafilm-mobile" }
 spektrafilm-core = { path = "crates/spektrafilm-core" }
 spektrafilm-gpu = { path = "crates/spektrafilm-gpu" }
 spektrafilm-io = { path = "crates/spektrafilm-io" }

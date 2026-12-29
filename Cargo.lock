@@ -3873,13 +3873,10 @@ name = "spektrafilm-ios"
 version = "0.1.2"
 dependencies = [
  "anyhow",
- "half",
  "rayon",
- "serde_json",
- "spektrafilm-core",
- "spektrafilm-gpu",
  "spektrafilm-io",
  "spektrafilm-math",
+ "spektrafilm-mobile",
 ]
 
 [[package]]
@@ -3895,6 +3892,20 @@ dependencies = [
  "rayon",
  "rustfft",
  "thiserror 2.0.18",
+]
+
+[[package]]
+name = "spektrafilm-mobile"
+version = "0.1.2"
+dependencies = [
+ "anyhow",
+ "libc",
+ "rayon",
+ "serde_json",
+ "spektrafilm-core",
+ "spektrafilm-gpu",
+ "spektrafilm-io",
+ "spektrafilm-math",
 ]
 
 [[package]]

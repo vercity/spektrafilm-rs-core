@@ -1,39 +1,12 @@
 //! One post-grain CMY image for interactive proofs. A slot is never shared
 //! by reference with a render: a hit copies under the lock, eviction drops
 //! the mapping immediately. No image, path or digest goes to disk or logs.
-use super::{ImageBuf, Path, Pipeline, SpektraRawOptions, process::Process};
+use super::{ImageBuf, Path, Pipeline, SpektraRawOptions, process::Process, sha256::digest};
 use spektrafilm_core::calibration::EmulsionRevision;
 use spektrafilm_math::precision::Scalar;
 use std::sync::{Mutex, MutexGuard};
 
 type Digest = [u8; 32];
-
-#[cfg(any(target_os = "macos", target_os = "ios"))]
-unsafe extern "C" {
-    fn CC_SHA256(input: *const u8, count: u32, output: *mut u8) -> *mut u8;
-    fn gilt_trial_map(length: usize) -> *mut u8;
-    fn gilt_trial_unmap(ptr: *mut u8, length: usize);
-}
-
-#[cfg(any(target_os = "macos", target_os = "ios"))]
-fn digest(data: &[u8]) -> Option<Digest> {
-    let mut result = [0u8; 32];
-    // SAFETY: CommonCrypto reads exactly count bytes synchronously and
-    // writes the SHA-256 digest into our disjoint 32-byte buffer.
-    let p = unsafe {
-        CC_SHA256(
-            data.as_ptr(),
-            data.len().try_into().ok()?,
-            result.as_mut_ptr(),
-        )
-    };
-    (!p.is_null()).then_some(result)
-}
-
-#[cfg(not(any(target_os = "macos", target_os = "ios")))]
-fn digest(_: &[u8]) -> Option<Digest> {
-    None
-}
 
 fn pixels(data: &[Scalar]) -> &[u8] {
     // SAFETY: Scalar is an initialized primitive float without padding.
@@ -50,7 +23,7 @@ struct Mapping {
 unsafe impl Send for Mapping {}
 
 impl Mapping {
-    #[cfg(any(target_os = "macos", target_os = "ios"))]
+    #[cfg(unix)]
     fn new(data: &[Scalar]) -> Option<Self> {
         let bytes = std::mem::size_of_val(data);
         if bytes == 0 {
@@ -58,12 +31,26 @@ impl Mapping {
         }
         // SAFETY: the returned private mapping has at least bytes writable bytes.
         unsafe {
-            let ptr = std::ptr::NonNull::new(gilt_trial_map(bytes))?;
+            let addr = libc::mmap(
+                std::ptr::null_mut(),
+                bytes,
+                libc::PROT_READ | libc::PROT_WRITE,
+                libc::MAP_PRIVATE | libc::MAP_ANON,
+                -1,
+                0,
+            );
+            if addr == libc::MAP_FAILED {
+                return None;
+            }
+            let Some(ptr) = std::ptr::NonNull::<u8>::new(addr.cast()) else {
+                libc::munmap(addr, bytes);
+                return None;
+            };
             std::ptr::copy_nonoverlapping(data.as_ptr().cast(), ptr.as_ptr(), bytes);
             Some(Self { ptr, bytes })
         }
     }
-    #[cfg(not(any(target_os = "macos", target_os = "ios")))]
+    #[cfg(not(unix))]
     fn new(_: &[Scalar]) -> Option<Self> {
         None
     }
@@ -78,10 +65,10 @@ impl Mapping {
 }
 impl Drop for Mapping {
     fn drop(&mut self) {
-        #[cfg(any(target_os = "macos", target_os = "ios"))]
+        #[cfg(unix)]
         // SAFETY: matching length and exactly one owner even after eviction.
         unsafe {
-            gilt_trial_unmap(self.ptr.as_ptr(), self.bytes)
+            libc::munmap(self.ptr.as_ptr().cast(), self.bytes);
         }
     }
 }
@@ -119,12 +106,10 @@ fn slot() -> MutexGuard<'static, Slot> {
     SLOT.lock().unwrap_or_else(|e| e.into_inner())
 }
 
-#[unsafe(no_mangle)]
-pub extern "C" fn spektra_trial_density_bytes() -> u64 {
+pub fn trial_density_bytes() -> u64 {
     slot().entry.as_ref().map_or(0, |v| v.plane.bytes as u64)
 }
-#[unsafe(no_mangle)]
-pub extern "C" fn spektra_trial_density_hits() -> u64 {
+pub fn trial_density_hits() -> u64 {
     slot().hits
 }
 
@@ -218,8 +203,8 @@ impl Request {
         .ok()?;
         let key = Key {
             revision,
-            input: digest(pixels(&image.data))?,
-            recipe: digest(&recipe)?,
+            input: digest(pixels(&image.data)),
+            recipe: digest(&recipe),
             edge,
             width,
             height,
@@ -309,10 +294,7 @@ impl Drop for Request {
     }
 }
 
-#[cfg(test)]
-pub(super) static TEST_GATE: Mutex<()> = Mutex::new(());
-
-#[cfg(all(test, any(target_os = "ios", target_os = "macos")))]
+#[cfg(all(test, unix))]
 mod tests {
     use super::*;
     use crate::{LINEAR_SRGB_RGBA, RuntimeParams, cache};
@@ -485,7 +467,6 @@ mod tests {
 
     #[test]
     fn single_mapping_transaction_and_epoch_fence() {
-        let _gate = TEST_GATE.lock().unwrap();
         clear();
         let (dir, p, o) = fixture();
         let input = ImageBuf::new(12, 7);
@@ -515,18 +496,18 @@ mod tests {
         b.finish(true);
         assert!(a.read(true).is_none());
         assert_eq!(a.read(false).unwrap().data, input.data);
-        assert_eq!(spektra_trial_density_bytes(), 12 * 7 * 12);
+        assert_eq!(trial_density_bytes(), 12 * 7 * 12);
         b.stage(&input, true);
         b.finish(false);
-        assert_eq!(spektra_trial_density_bytes(), 0);
+        assert_eq!(trial_density_bytes(), 0);
         a.stage(&input, false);
-        std::thread::spawn(|| cache::spektra_release_calibration_cache())
+        std::thread::spawn(|| cache::release_caches())
             .join()
             .unwrap();
         a.finish(true);
         b.stage(&input, false);
         b.finish(true);
-        assert_eq!(spektra_trial_density_bytes(), 0);
+        assert_eq!(trial_density_bytes(), 0);
         let mut fresh = request();
         fresh.stage(&input, false);
         fresh.finish(true);

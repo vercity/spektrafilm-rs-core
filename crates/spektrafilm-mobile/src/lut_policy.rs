@@ -269,19 +269,10 @@ pub(super) fn record(counters: [u64; 4]) {
     LAST.set(counters);
 }
 
-/// # Safety
-/// A non-null out must have space for four u64 counters. Call on the same
-/// thread as the synchronous bridge. Neither override exists in shipping iOS.
 #[cfg(all(feature = "stage2a-audit", not(target_os = "ios")))]
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn spektra_audit_lut(mode: i32, out: *mut u64) {
+pub fn audit_lut(mode: i32) -> [u64; 4] {
     MODE.set(mode);
-    let counts = LAST.replace([0; 4]);
-    if !out.is_null() {
-        unsafe {
-            std::ptr::copy_nonoverlapping(counts.as_ptr(), out, 4);
-        }
-    }
+    LAST.replace([0; 4])
 }
 
 #[cfg(test)]

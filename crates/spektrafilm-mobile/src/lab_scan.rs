@@ -357,6 +357,7 @@ mod tests {
                     strips::ROWS,
                     &p.color_reference(),
                     None,
+                    None,
                 )
                 .unwrap();
                 assert_eq!(out.data.len(), original.data.len());

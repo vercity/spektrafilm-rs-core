@@ -9,30 +9,30 @@ const RGB: u64 = 12;
 #[repr(C)]
 #[derive(Clone, Copy, Default)]
 pub struct SpektraMemoryRequest {
-    source_width: u32,
-    source_height: u32,
-    width: u32,
-    height: u32,
-    output_width: u32,
-    output_height: u32,
-    route: u32,
-    bits: u32,
-    strength: f32,
-    grain: f32,
-    halation: f32,
+    pub source_width: u32,
+    pub source_height: u32,
+    pub width: u32,
+    pub height: u32,
+    pub output_width: u32,
+    pub output_height: u32,
+    pub route: u32,
+    pub bits: u32,
+    pub strength: f32,
+    pub grain: f32,
+    pub halation: f32,
 }
 
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default)]
 pub struct SpektraMemoryPlan {
-    required: u64,
-    pub(super) remaining: u64,
-    decode: u64,
-    render: u64,
-    encode: u64,
-    pub(super) fft: u64,
-    pub(super) flags: u32,
-    stage: u32,
+    pub required: u64,
+    pub remaining: u64,
+    pub decode: u64,
+    pub render: u64,
+    pub encode: u64,
+    pub fft: u64,
+    pub flags: u32,
+    pub stage: u32,
 }
 
 fn pixels(w: u32, h: u32) -> Result<u64> {
@@ -304,11 +304,69 @@ fn legacy_grain_bytes(layered: bool) -> u64 {
     }
 }
 
-fn plan(q: SpektraMemoryRequest, film: &str, print: &str, json: &str) -> Result<SpektraMemoryPlan> {
+fn encode_bytes(width: u32, height: u32, bits: u32, tiff: bool) -> Result<u64> {
+    let out = pixels(width, height)?;
+    ensure!(matches!(bits, 8 | 16 | 32), "invalid output depth");
+    Ok(if tiff && bits >= 16 {
+        // The same geometry as the writer. RGB32F is borrowed. Only TIFF16
+        // quantizes, into one reusable strip. Allow 3 strips for compressed
+        // Vec growth (including incompressible data) and 1 MiB codec scratch.
+        let rows = spektrafilm_io::raster::tiff_strip_rows(width, bits as u8);
+        let strip = u64::from(width) * u64::from(rows.min(height)) * 3 * u64::from(bits / 8);
+        out * RGB + strip * (3 + u64::from(bits == 16)) + MIB
+    } else {
+        // TIFF8, PNG, JPEG and EXR keep their previous full-plane allowances.
+        out * (RGB + 2 * 3 * u64::from(bits / 8))
+    })
+}
+
+/// Direct exports can peak in the encoder. The historical iOS bridge checks
+/// this separately at preflight and supplies no explicit budget here.
+fn output_bytes(request: &RenderRequest<'_>, w: u32, h: u32) -> Result<u64> {
+    if request.available_memory_bytes.is_none() {
+        return Ok(0);
+    }
+    let bits = match request.encoding {
+        Some((depth, _, _)) => u32::from(depth),
+        None if request.options.linear_output == 1 => return Ok(0), // streamed RGBA rows
+        None => 8,
+    };
+    let tiff = request
+        .output
+        .extension()
+        .and_then(|v| v.to_str())
+        .is_some_and(|v| v.eq_ignore_ascii_case("tif") || v.eq_ignore_ascii_case("tiff"));
+    encode_bytes(w, h, bits, tiff)
+}
+
+pub(super) fn validate_fixed(
+    image: &ImageBuf,
+    request: &RenderRequest<'_>,
+) -> Result<(), RenderFailure> {
+    if let Some(available) = request.available_memory_bytes {
+        let (w, h) = (image.width, image.height);
+        let input = image.pixel_count() as u64;
+        let mut plan = SpektraMemoryPlan {
+            render: input * 24,
+            encode: output_bytes(request, w, h)?,
+            ..Default::default()
+        };
+        plan.finish(input * RGB);
+        admit(w, h, plan, available, true)?;
+    }
+    Ok(())
+}
+
+pub fn plan(
+    q: SpektraMemoryRequest,
+    film: &str,
+    print: &str,
+    json: &str,
+) -> Result<SpektraMemoryPlan> {
     plan_for_format(q, film, print, json, false)
 }
 
-fn plan_for_format(
+pub fn plan_for_format(
     q: SpektraMemoryRequest,
     film: &str,
     print: &str,
@@ -348,25 +406,11 @@ fn plan_for_format(
     );
     let source = u64::from(q.source_width) * u64::from(q.source_height);
     let input = pixels(q.width, q.height)?;
-    let out = pixels(q.output_width, q.output_height)?;
     let source = source.min(MAX_PIXELS);
     // Platform input can use scaled strips. Native full-frame eligibility is
     // checked separately (route 3) before entering the sensor decoder.
     result.decode = source * RGB + input * 16 + 8 * MIB;
-    result.encode = if tiff && q.bits >= 16 {
-        // The same geometry as the writer. RGB32F is borrowed. Only TIFF16
-        // quantizes, into one reusable strip. Allow 3 strips for compressed
-        // Vec growth (including incompressible data) and 1 MiB codec scratch.
-        let rows = spektrafilm_io::raster::tiff_strip_rows(q.output_width, q.bits as u8);
-        let strip = u64::from(q.output_width)
-            * u64::from(rows.min(q.output_height))
-            * 3
-            * u64::from(q.bits / 8);
-        out * RGB + strip * (3 + u64::from(q.bits == 16)) + MIB
-    } else {
-        // TIFF8, PNG, JPEG and EXR keep their previous full-plane allowances.
-        out * (RGB + 2 * 3 * u64::from(q.bits / 8))
-    };
+    result.encode = encode_bytes(q.output_width, q.output_height, q.bits, tiff)?;
     match q.route {
         0 if film != "original" && !matches!(film, coast_look::ID | coast_look::LEGACY_ID) => {
             ensure!(
@@ -400,61 +444,6 @@ fn plan_for_format(
     Ok(result)
 }
 
-/// # Safety
-/// Strings must be live NUL-terminated UTF-8 and out a disjoint writable
-/// SpektraMemoryPlan. No pointers or image data are retained.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn spektra_plan_memory(
-    request: SpektraMemoryRequest,
-    film: *const c_char,
-    print: *const c_char,
-    json: *const c_char,
-    out: *mut SpektraMemoryPlan,
-) -> i32 {
-    unsafe { plan_from_c(request, film, print, json, out, false) }
-}
-
-/// # Safety
-/// As for spektra_plan_memory. Use only for TIFF file exports.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn spektra_plan_tiff_memory(
-    request: SpektraMemoryRequest,
-    film: *const c_char,
-    print: *const c_char,
-    json: *const c_char,
-    out: *mut SpektraMemoryPlan,
-) -> i32 {
-    unsafe { plan_from_c(request, film, print, json, out, true) }
-}
-
-unsafe fn plan_from_c(
-    request: SpektraMemoryRequest,
-    film: *const c_char,
-    print: *const c_char,
-    json: *const c_char,
-    out: *mut SpektraMemoryPlan,
-    tiff: bool,
-) -> i32 {
-    if out.is_null() || [film, print, json].iter().any(|p| p.is_null()) {
-        return 1;
-    }
-    let parsed = catch_unwind(|| -> Result<_> {
-        let [film, print, json] =
-            [film, print, json].map(|p| unsafe { CStr::from_ptr(p) }.to_str());
-        if tiff {
-            plan_for_format(request, film?, print?, json?, true)
-        } else {
-            plan(request, film?, print?, json?)
-        }
-    });
-    if let Ok(Ok(p)) = parsed {
-        unsafe { out.write(p) }
-        0
-    } else {
-        1
-    }
-}
-
 // An optional, single CMY plane, sized *after* working geometry.
 // The Darwin mapping is rounded to the 16 KiB device page. A previous
 // plane, if any, is already reflected in os_proc_available_memory.
@@ -484,9 +473,9 @@ pub(super) fn trial_density_bytes(
 pub(super) fn validate(
     image: &ImageBuf,
     pipeline: &Pipeline,
-    strength: f32,
     lab: bool,
     trial_plane: u64,
+    request: &RenderRequest<'_>,
 ) -> Result<bool, RenderFailure> {
     let p = &pipeline.params;
     let mut plan = SpektraMemoryPlan::default();
@@ -494,41 +483,55 @@ pub(super) fn validate(
         image.width,
         image.height,
         p,
-        strength,
+        request.options.strength,
         lab,
         Some(&pipeline.film),
     )?;
+    let available_memory_bytes = request.available_memory_bytes;
+    let (w, h, _) = working_size(image.width, image.height, p)?;
+    plan.encode = output_bytes(request, w, h)?;
     plan.finish(image.pixel_count() as u64 * RGB);
     #[cfg(target_os = "ios")]
-    {
+    let available_memory_bytes = available_memory_bytes.or_else(|| {
         unsafe extern "C" {
             fn os_proc_available_memory() -> usize;
         }
-        let available = unsafe { os_proc_available_memory() } as u64;
-        if !fits(plan.remaining, available) {
-            let (w, h, _) = working_size(image.width, image.height, p)?;
-            return Err(RenderFailure::MemoryLimit(w, h, plan, available));
-        }
-        // Optional trial overhead: recoverable input, extra full-frame CPU
-        // projections, two shared buffers, LUT metadata and Metal compiler.
-        // A tight budget only vetoes acceleration; the CPU plan still fits.
-        let trial = 6 * RGB * image.pixel_count() as u64 + 64 * MIB + trial_plane;
-        // Simulator reports zero instead of a per-process memory limit.
-        Ok((cfg!(target_abi = "sim") && available == 0)
-            || available > plan.remaining.saturating_add(trial))
-    }
-    #[cfg(not(target_os = "ios"))]
-    {
-        let _ = trial_plane;
-        Ok(true)
-    }
+        // SAFETY: Darwin exposes this process query without arguments.
+        Some(unsafe { os_proc_available_memory() } as u64)
+    });
+    let Some(available) = available_memory_bytes else {
+        return Ok(true);
+    };
+    admit(
+        w,
+        h,
+        plan,
+        available,
+        request.available_memory_bytes.is_some(),
+    )?;
+    // A tight budget only vetoes the optional trial work if the CPU plan fits.
+    let trial = 6 * RGB * image.pixel_count() as u64 + 64 * MIB + trial_plane;
+    Ok(
+        (cfg!(all(target_os = "ios", target_abi = "sim")) && available == 0)
+            || available > plan.remaining.saturating_add(trial),
+    )
 }
 
-#[unsafe(no_mangle)]
-pub extern "C" fn spektra_memory_fits(required: u64, available: u64) -> bool {
-    fits(required, available)
+fn admit(
+    w: u32,
+    h: u32,
+    plan: SpektraMemoryPlan,
+    available: u64,
+    explicit: bool,
+) -> Result<(), RenderFailure> {
+    // Only the OS query uses zero as a sentinel for missing information.
+    if !fits(plan.remaining, available) || (explicit && available == 0) {
+        return Err(RenderFailure::MemoryLimit(w, h, plan, available));
+    }
+    Ok(())
 }
-fn fits(required: u64, available: u64) -> bool {
+
+pub fn fits(required: u64, available: u64) -> bool {
     if available == 0 {
         required <= 512 * MIB
     } else {
@@ -712,6 +715,36 @@ mod tests {
         assert!(both.required <= 1536 * MIB);
         assert_eq!(run("", recipe).flags & 192, 64);
         assert!(both.remaining >= both.render - n * 12);
+    }
+
+    #[test]
+    fn budget_must_exceed_remaining_even_on_host() {
+        let plan = plan(sample(), "kodak_portra_400", "", "{}").unwrap();
+        assert!(matches!(
+            admit(8064, 6048, plan, plan.remaining, true),
+            Err(RenderFailure::MemoryLimit(8064, 6048, _, _))
+        ));
+        assert!(admit(8064, 6048, plan, plan.remaining + 1, true).is_ok());
+    }
+
+    #[cfg(not(target_os = "ios"))]
+    #[test]
+    fn full_android_50mp_boundary_and_native_decode() {
+        let mut q = SpektraMemoryRequest {
+            source_width: 8192,
+            source_height: 6144,
+            width: 8192,
+            height: 6144,
+            output_width: 8192,
+            output_height: 6144,
+            ..sample()
+        };
+        assert!(plan_for_format(q, "original", "", "{}", true).is_ok());
+        q.route = 3;
+        assert_eq!(plan(q, "", "", "{}").unwrap().decode, 50_331_648 * 48);
+        q.source_height += 1;
+        assert!(plan(q, "", "", "{}").is_err());
+        assert!(pixels(16_385, 1).is_err());
     }
 
     #[test]
