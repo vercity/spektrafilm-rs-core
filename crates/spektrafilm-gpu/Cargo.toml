@@ -15,9 +15,11 @@ spektrafilm-math.workspace = true
 rayon.workspace = true
 thiserror.workspace = true
 tracing.workspace = true
-wgpu = { workspace = true, optional = true, features = ["wgsl"] }
 cudarc = { version = "0.19.7", optional = true, default-features = false, features = ["std", "driver", "nvrtc", "dynamic-loading", "cuda-12000"] }
 bytemuck = { version = "1.25", features = ["derive"] }
+
+[target.'cfg(not(any(target_os = "ios", target_os = "android")))'.dependencies]
+wgpu = { workspace = true, optional = true, features = ["wgsl"] }
 pollster = "0.4"
 
 [target.'cfg(any(target_os = "macos", target_os = "ios"))'.dependencies]
@@ -27,7 +29,7 @@ cblas = "0.4"
 blas-src = { version = "0.10", features = ["accelerate"] }
 accelerate-src = "0.3"
 
-[target.'cfg(not(any(target_os = "macos", target_os = "ios", target_os = "windows")))'.dependencies]
+[target.'cfg(not(any(target_os = "macos", target_os = "ios", target_os = "windows", target_os = "android")))'.dependencies]
 cblas = "0.4"
 blas-src = { version = "0.10", features = ["openblas"] }
 openblas-src = "0.10"

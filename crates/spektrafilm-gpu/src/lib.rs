@@ -1,9 +1,18 @@
 pub mod cpu_backend;
-#[cfg(any(feature = "wgpu-backend", feature = "cuda-backend"))]
-mod optical_blur;
 #[cfg(feature = "cuda-backend")]
 pub mod cuda_backend;
-#[cfg(feature = "wgpu-backend")]
+#[cfg(any(
+    all(
+        feature = "wgpu-backend",
+        not(any(target_os = "ios", target_os = "android"))
+    ),
+    feature = "cuda-backend"
+))]
+mod optical_blur;
+#[cfg(all(
+    feature = "wgpu-backend",
+    not(any(target_os = "ios", target_os = "android"))
+))]
 pub mod wgpu_backend;
 
 use spektrafilm_math::image::ImageBuf;
@@ -468,7 +477,10 @@ pub fn select_backend() -> Box<dyn ComputeBackend> {
         tracing::warn!("CUDA backend requested but spektrafilm-gpu was built without cuda-backend");
     }
 
-    #[cfg(feature = "wgpu-backend")]
+    #[cfg(all(
+        feature = "wgpu-backend",
+        not(any(target_os = "ios", target_os = "android"))
+    ))]
     {
         if requested.as_deref().is_none() || requested.as_deref() == Some("wgpu") {
             if let Some(gpu) = wgpu_backend::WgpuBackend::new() {
