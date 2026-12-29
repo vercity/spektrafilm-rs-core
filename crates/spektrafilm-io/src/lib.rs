@@ -1,3 +1,4 @@
+mod dng_opcodes;
 mod input;
 mod lens;
 pub mod raster;

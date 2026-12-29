@@ -108,13 +108,16 @@ pub fn decode_with_options(path: &Path, options: DevelopOptions) -> Result<Image
     }
     .unwrap_or(sensor);
     validate_area(area, sensor.d)?;
-    if path
+    let gain_maps_applied = if path
         .extension()
         .is_some_and(|ext| ext.eq_ignore_ascii_case("dng"))
         && matches!(raw.photometric, RawPhotometricInterpretation::Cfa(_))
     {
         adjust_dng_white_level(&mut raw, area);
-    }
+        crate::dng_opcodes::apply(&source, &mut raw, area)?
+    } else {
+        false
+    };
     let color_matrix = raw
         .color_matrix
         .get_key_value(&Illuminant::D65)
@@ -159,9 +162,11 @@ pub fn decode_with_options(path: &Path, options: DevelopOptions) -> Result<Image
             // LibRaw keeps the sensor's active rectangle on DNG, ignoring DefaultCrop.
             // Rawler applies it during CFA demosaicing only.
             let mut develop = RawDevelop::default();
-            develop
-                .steps
-                .retain(|step| !matches!(step, ProcessingStep::CropDefault | ProcessingStep::SRgb));
+            develop.steps.retain(|step| match step {
+                ProcessingStep::CropDefault | ProcessingStep::SRgb => false,
+                ProcessingStep::Rescale => !gain_maps_applied,
+                _ => true,
+            });
             let intermediate = develop
                 .develop_intermediate(&raw)
                 .with_context(|| format!("developing RAW image {}", path.display()))?;
