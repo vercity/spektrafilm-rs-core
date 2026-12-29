@@ -9,6 +9,7 @@ members = [
     "crates/spektrafilm-cli",
     "crates/spektrafilm-gui",
     "crates/spektrafilm-mobile",
+    "crates/spektrafilm-android",
     "crates/spektrafilm-ios",
 ]
 

@@ -3760,6 +3760,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "spektrafilm-android"
+version = "0.1.2"
+dependencies = [
+ "anyhow",
+ "jni",
+ "serde_json",
+ "spektrafilm-mobile",
+]
+
+[[package]]
 name = "spektrafilm-cli"
 version = "0.1.2"
 dependencies = [
