@@ -171,7 +171,7 @@ pub(super) fn qualified(film: &str, print: &str, request: &Value) -> bool {
             _ => false,
         }),
         "raw" => fields(obj, |k, v| match k {
-            "use_proraw_camera_base" | "lens_correction" => v.is_boolean(),
+            "use_proraw_camera_base" | "lens_correction" | "chroma_denoise" => v.is_boolean(),
             "white_balance" => matches!(
                 v.as_str(),
                 Some("as_shot" | "daylight" | "tungsten" | "custom")

@@ -1,3 +1,6 @@
+/// Storage type for half-precision textures, independent of pipeline precision.
+pub use half::f16 as Float16;
+
 /// Precision type alias for the pixel pipeline.
 ///
 /// Default: f32 for GPU speed and memory efficiency.

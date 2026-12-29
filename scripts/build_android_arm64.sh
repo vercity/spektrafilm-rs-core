@@ -56,7 +56,7 @@ verify_elf() {
             *) echo "Unexpected DT_NEEDED $name" >&2; exit 1 ;;
         esac
     done
-    for name in HasLensCalibration PlanMemory PlanTiffMemory RenderFilmFile RenderTrialFile RenderExportFile WritePhotoFile ReleaseCaches; do
+    for name in HasLensCalibration PlanMemory PlanTiffMemory RenderFilmFile RenderTrialFile RenderExportFile WritePhotoFile ReleaseCaches CompileGlpLut ResolveGlpSpace; do
         echo "$symbols" | awk -v sym="Java_com_gilt_engine_SpektraNative_native$name" '
             $4 == "FUNC" && $5 == "GLOBAL" && $6 == "DEFAULT" && $7 != "UND" && $8 == sym { print; found++ }
             END { if (found != 1) { print "Missing or duplicate JNI export " sym > "/dev/stderr"; exit 1 } }

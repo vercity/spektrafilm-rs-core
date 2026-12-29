@@ -133,6 +133,23 @@ mod tests {
         let film = "kodak_gold_200";
         let paper = "kodak_portra_endura";
         let v2 = r#"{"gilt":{"grain_version":2}}"#;
+        assert!(!runtime_params(v2, film, paper).unwrap().raw.chroma_denoise);
+        for enabled in [false, true] {
+            let json = serde_json::json!({
+                "gilt":{"grain_version":2}, "raw":{"chroma_denoise":enabled}
+            })
+            .to_string();
+            let recipe = runtime_params(&json, film, paper).unwrap();
+            assert_eq!(recipe.raw.chroma_denoise, enabled);
+            assert!(
+                recipe.params.settings.use_scanner_lut && recipe.params.settings.use_enlarger_lut
+            );
+            assert_eq!(
+                admit(&json, 2048, 2048, film, paper),
+                admit(v2, 2048, 2048, film, paper)
+            );
+        }
+        assert!(runtime_params(r#"{"raw":{"chroma_denoise":1}}"#, film, paper).is_err());
         let active = cfg!(any(target_os = "macos", target_os = "ios"))
             && size_of::<spektrafilm_math::Scalar>() == 4;
         for edge in [448, 2048] {

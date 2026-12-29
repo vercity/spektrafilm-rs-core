@@ -59,6 +59,7 @@ impl RawDevelopSettings {
         DevelopOptions {
             white_balance,
             lens_correction: self.lens_correction,
+            ..Default::default()
         }
     }
 

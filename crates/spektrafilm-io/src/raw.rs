@@ -57,6 +57,8 @@ pub enum WhiteBalance {
 pub struct DevelopOptions {
     pub white_balance: WhiteBalance,
     pub lens_correction: bool,
+    /// Opt in to noise-profile guided chroma filtering after white balance.
+    pub chroma_denoise: bool,
 }
 
 pub fn decode(path: &Path) -> Result<ImageBuf> {
@@ -68,13 +70,13 @@ pub fn decode_with_options(path: &Path, options: DevelopOptions) -> Result<Image
     let adaptation = white_balance.adaptation()?;
     #[cfg(feature = "libraw")]
     if let Some(mut image) = libraw::develop(path, matches!(white_balance, WhiteBalance::AsShot))? {
-        if options.lens_correction {
+        if options.lens_correction || options.chroma_denoise {
             let source = RawSource::new(path)
                 .with_context(|| format!("opening RAW image {}", path.display()))?;
-            crate::lens::apply(&source, &mut image)
-                .with_context(|| format!("correcting RAW lens for {}", path.display()))?;
+            finish(path, &source, &mut image, options, adaptation)?;
+        } else {
+            apply_white_balance(&mut image, adaptation);
         }
-        apply_white_balance(&mut image, adaptation);
         tracing::debug!("developed RAW image with LibRaw");
         return Ok(image);
     }
@@ -180,12 +182,26 @@ pub fn decode_with_options(path: &Path, options: DevelopOptions) -> Result<Image
             path.display()
         )
     })?;
+    finish(path, &source, &mut image, options, adaptation)?;
+    Ok(image)
+}
+
+fn finish(
+    path: &Path,
+    source: &RawSource,
+    image: &mut ImageBuf,
+    options: DevelopOptions,
+    adaptation: Option<[[f64; 3]; 3]>,
+) -> Result<()> {
     if options.lens_correction {
-        crate::lens::apply(&source, &mut image)
+        crate::lens::apply(source, image)
             .with_context(|| format!("correcting RAW lens for {}", path.display()))?;
     }
-    apply_white_balance(&mut image, adaptation);
-    Ok(image)
+    apply_white_balance(image, adaptation);
+    if options.chroma_denoise {
+        crate::raw_denoise::apply(source, image);
+    }
+    Ok(())
 }
 
 /// Query the same EXIF and calibrated profile used by the native DNG decoder.

@@ -9,7 +9,7 @@ use anyhow::{Context, Result, ensure};
 use jni::{
     Env, EnvUnowned,
     errors::ThrowRuntimeExAndDefault,
-    objects::{JClass, JString},
+    objects::{JByteArray, JClass, JString},
     sys::{jboolean, jdouble, jfloat, jint, jlong},
 };
 use serde_json::{Value, json};
@@ -63,6 +63,44 @@ fn unsigned(value: jint) -> Result<u32> {
 fn depth(bits: jint) -> Result<u8> {
     ensure!(matches!(bits, 8 | 16 | 32), "invalid output depth");
     Ok(bits as u8)
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_gilt_engine_SpektraNative_nativeCompileGlpLut<'a>(
+    mut caller: EnvUnowned<'a>,
+    _: JClass<'a>,
+    profile: JString<'a>,
+    sliders: JString<'a>,
+) -> JByteArray<'a> {
+    caller
+        .with_env(|env| {
+            let lut = mobile::glp::compile_lut(
+                &profile.try_to_string(env)?,
+                &sliders.try_to_string(env)?,
+            )
+            .map_err(|e| jni::errors::Error::ParseFailed(format!("GLP: {e:#}")))?;
+            env.byte_array_from_slice(&lut)
+        })
+        .resolve::<ThrowRuntimeExAndDefault>()
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_gilt_engine_SpektraNative_nativeResolveGlpSpace<'a>(
+    mut caller: EnvUnowned<'a>,
+    _: JClass<'a>,
+    profile: JString<'a>,
+    sliders: JString<'a>,
+) -> JString<'a> {
+    caller
+        .with_env(|env| {
+            let space = mobile::glp::resolve_space(
+                &profile.try_to_string(env)?,
+                &sliders.try_to_string(env)?,
+            )
+            .map_err(|e| jni::errors::Error::ParseFailed(format!("GLP: {e:#}")))?;
+            env.new_string(space)
+        })
+        .resolve::<ThrowRuntimeExAndDefault>()
 }
 
 #[unsafe(no_mangle)]

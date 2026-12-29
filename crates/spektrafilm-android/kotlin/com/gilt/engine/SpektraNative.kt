@@ -30,6 +30,16 @@ object SpektraNative {
 
     @JvmStatic external fun nativeHasLensCalibration(path: String): Int
 
+    /**
+     * 33³ RGBA16F, 287496 little-endian bytes, R fastest. Use "{}" for defaults.
+     * Both GLP calls throw RuntimeException for invalid profiles or slider keys/types.
+     * Finite UI values are clamped to each slider's range.
+     */
+    @JvmStatic external fun nativeCompileGlpLut(profileJson: String, slidersJson: String): ByteArray?
+
+    /** Resolved GLP space object including 1.0 defaults and monochrome overrides. */
+    @JvmStatic external fun nativeResolveGlpSpace(profileJson: String, slidersJson: String): String
+
     @JvmStatic external fun nativePlanMemory(
         film: String, printStock: String, runtimeJson: String,
         sourceWidth: Int, sourceHeight: Int, width: Int, height: Int,

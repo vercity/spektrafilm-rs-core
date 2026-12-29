@@ -190,6 +190,7 @@ impl RawOptions {
         Ok(raw::DevelopOptions {
             white_balance: self.white_balance(is_raw)?,
             lens_correction: self.raw_lens_correction,
+            ..Default::default()
         })
     }
 

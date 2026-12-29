@@ -3,6 +3,8 @@ mod coast_look;
 mod density;
 mod file_export;
 mod film_edge;
+#[cfg(not(target_os = "ios"))]
+pub mod glp;
 mod gpu_policy;
 mod lab_scan;
 mod lut_policy;
@@ -527,6 +529,11 @@ fn runtime_params(json: &str, film: &str, print: &str) -> Result<DevelopmentReci
         .map(|v| v.as_bool().context("invalid RAW lens correction"))
         .transpose()?
         .unwrap_or(false);
+    let chroma_denoise = raw
+        .get("chroma_denoise")
+        .map(|v| v.as_bool().context("invalid RAW chroma denoise"))
+        .transpose()?
+        .unwrap_or(false);
     fn verify_keys(requested: &Value, decoded: &Value) -> Result<()> {
         if let Some(fields) = requested.as_object() {
             for (key, value) in fields {
@@ -552,6 +559,7 @@ fn runtime_params(json: &str, film: &str, print: &str) -> Result<DevelopmentReci
         raw: raw::DevelopOptions {
             white_balance,
             lens_correction,
+            chroma_denoise,
         },
         film_channels,
         print_channels,
