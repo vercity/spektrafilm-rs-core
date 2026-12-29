@@ -152,7 +152,7 @@ impl Pipeline {
         )
     }
 
-    pub(super) fn color_reference(&self) -> ColorReference {
+    pub fn color_reference(&self) -> ColorReference {
         ColorReference::compute_with_preflash(
             &self.film,
             &self.print,
@@ -183,7 +183,7 @@ impl Pipeline {
                         &self.film,
                         &self.params,
                         backend,
-                        self.tc_lut.as_ref(),
+                        self.tc_lut.as_deref(),
                         self.mallett_core.as_ref(),
                         filming::select_illuminant(&self.front_illuminant),
                         color_ref.filming_exposure_correction,
@@ -219,6 +219,7 @@ impl Pipeline {
                         self.preflash_raw,
                         color_ref.printing_exposure_correction,
                         pixel_size_um,
+                        &self.lut_session,
                     );
                     print_stage_timing(stage_timings, "printing_expose", start);
                     dump_if_env("SPEKTRAFILM_DUMP_PRINT_LOG_RAW", &raw);
@@ -237,13 +238,14 @@ impl Pipeline {
                     } else {
                         &self.print
                     };
-                    let rgb = scanning::process(
+                    let rgb = scanning::scan_with_session(
                         &image,
                         stock,
                         &self.params,
                         backend,
                         color_ref,
                         &self.output_gamut,
+                        &self.lut_session,
                     );
                     print_stage_timing(stage_timings, "scanning", start);
                     tracing::info!("pipeline: scanning complete");

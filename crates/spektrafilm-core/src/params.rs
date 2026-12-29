@@ -31,6 +31,25 @@ pub struct DiffusionFilterParams {
 }
 
 impl DiffusionFilterParams {
+    pub fn pyramid_workspace(&self, w: u32, h: u32, pitch: f32) -> u64 {
+        if !self.active {
+            return 0;
+        }
+        spektrafilm_model::diffusion::diffusion_v2_workspace(w, h, &self.to_model(), pitch.into())
+    }
+
+    pub fn cpu_workspace(&self, w: u32, h: u32, pixel_size_um: f32) -> (u64, u64) {
+        if !self.active {
+            return (0, 0);
+        }
+        spektrafilm_model::diffusion::diffusion_workspace(
+            w,
+            h,
+            &self.to_model(),
+            pixel_size_um.into(),
+        )
+    }
+
     /// Borrowed view as the model crate's `DiffusionFilter` (f64), for the
     /// CPU diffusion-filter apply. `family` borrows `self.filter_family`.
     pub fn to_model(&self) -> spektrafilm_model::diffusion::DiffusionFilter<'_> {
@@ -73,6 +92,9 @@ pub struct CameraParams {
     pub exposure_compensation_ev: f32,
     #[serde(default = "default_true")]
     pub auto_exposure: bool,
+    /// Auto-meter reading from an earlier render of this frame. Independent of manual EV.
+    #[serde(skip)]
+    pub locked_autoexposure_ev: Option<f64>,
     #[serde(default = "default_center_weighted")]
     pub auto_exposure_method: String,
     #[serde(default)]
@@ -94,6 +116,7 @@ impl Default for CameraParams {
         Self {
             exposure_compensation_ev: 0.0,
             auto_exposure: true,
+            locked_autoexposure_ev: None,
             auto_exposure_method: "center_weighted".into(),
             lens_blur_um: 0.0,
             film_format_mm: 35.0,
@@ -188,6 +211,12 @@ impl Default for ScannerParams {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct GrainParams {
+    /// Missing versions replay the NumPy-compatible serial v1 streams.
+    #[serde(default = "default_1i", deserialize_with = "decode_grain_version")]
+    pub grain_version: u32,
+    /// Capture-specific RNG stream. Zero reproduces the original v1 sampler.
+    #[serde(skip)]
+    pub frame_seed: u32,
     #[serde(default = "default_true")]
     pub active: bool,
     #[serde(default = "default_true")]
@@ -220,6 +249,13 @@ pub struct GrainParams {
     pub monochrome: bool,
 }
 
+fn decode_grain_version<'de, D: serde::Deserializer<'de>>(decoder: D) -> Result<u32, D::Error> {
+    match u32::deserialize(decoder)? {
+        v @ (1 | 2) => Ok(v),
+        _ => Err(serde::de::Error::custom("unsupported grain version")),
+    }
+}
+
 fn default_02_f64() -> f64 {
     0.2
 }
@@ -241,6 +277,8 @@ impl Default for GrainParams {
         Self {
             active: true,
             sublayers_active: true,
+            grain_version: 1,
+            frame_seed: 0,
             agx_particle_area_um2: 0.2,
             agx_particle_scale: [1.6, 1.6, 3.2],
             agx_particle_scale_layers: [2.0, 1.0, 0.5],
@@ -455,6 +493,9 @@ pub struct FilmRenderingParams {
     /// floor-middle entry. Ignored by colour profiles.
     #[serde(default)]
     pub development_time: Option<f64>,
+    /// An exact profiled push/pull condition, in stops. Zero is the reference process.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub development_stops: Option<f64>,
     #[serde(default)]
     pub grain: GrainParams,
     #[serde(default)]
@@ -470,6 +511,7 @@ impl Default for FilmRenderingParams {
         Self {
             density_curve_gamma: 1.0,
             development_time: None,
+            development_stops: None,
             grain: GrainParams::default(),
             halation: HalationParams::default(),
             dir_couplers: DirCouplersParams::default(),

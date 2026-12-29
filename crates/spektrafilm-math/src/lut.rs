@@ -68,6 +68,28 @@ pub fn bicubic_2d_f64(
     x: f64,
     y: f64,
 ) -> Vec<f64> {
+    let mut out = vec![0.0; channels];
+    bicubic_into(data, first_dim, second_dim, x, y, &mut out);
+    out
+}
+
+/// Hanatos always has three components. Keep the accumulator on the stack.
+pub(crate) fn bicubic_rgb(data: &[f64], size: usize, x: f64, y: f64) -> [f64; 3] {
+    let mut out = [0.0; 3];
+    bicubic_into(data, size, size, x, y, &mut out);
+    out
+}
+
+#[inline]
+fn bicubic_into(
+    data: &[f64],
+    first_dim: usize,
+    second_dim: usize,
+    x: f64,
+    y: f64,
+    result: &mut [f64],
+) {
+    let channels = result.len();
     let max_x = (first_dim - 1) as f64;
     let max_y = (second_dim - 1) as f64;
     let xf = x.clamp(0.0, max_x);
@@ -96,7 +118,6 @@ pub fn bicubic_2d_f64(
         mitchell_weight(fy - 1.0),
         mitchell_weight(fy - 2.0),
     ];
-    let mut result = vec![0.0f64; channels];
     let mut weight_sum = 0.0f64;
     for i in 0..4usize {
         let xi_idx = reflect_index(xi as isize + i as isize - 1, first_dim);
@@ -115,7 +136,6 @@ pub fn bicubic_2d_f64(
             result[c] /= weight_sum;
         }
     }
-    result
 }
 
 /// Mitchell-Netravali bicubic 2D interpolation on a regular grid.
@@ -220,6 +240,18 @@ fn reflect_index(idx: isize, len: usize) -> usize {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn hanatos_rgb_stack_matches_dynamic_channels_at_reflected_edges() {
+        let data: Vec<_> = (0..5 * 5 * 3).map(|i| (i as f64 - 11.0) / 17.0).collect();
+        for (x, y) in [(-0.1, 4.25), (1.125, 3.75), (4.0, 0.0), (0.0, 0.0)] {
+            let expected = bicubic_2d_f64(&data, 5, 5, 3, x, y);
+            let actual = bicubic_rgb(&data, 5, x, y);
+            for c in 0..3 {
+                assert_eq!(actual[c].to_bits(), expected[c].to_bits());
+            }
+        }
+    }
 
     #[test]
     fn test_trilinear_corners() {

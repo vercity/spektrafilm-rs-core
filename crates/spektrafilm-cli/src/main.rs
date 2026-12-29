@@ -92,6 +92,9 @@ enum Commands {
         /// Paper stock name.
         #[arg(long)]
         paper: Option<String>,
+        /// Scan the developed film directly, with no print stage.
+        #[arg(long, conflicts_with = "paper")]
+        scan_film: bool,
         /// LUT cube size, from 2 to 129 samples per axis.
         #[arg(
             long,
@@ -285,6 +288,7 @@ fn main() -> Result<()> {
         Commands::ExportLut {
             film,
             paper,
+            scan_film,
             size,
             input_encoding,
             output,
@@ -293,6 +297,7 @@ fn main() -> Result<()> {
             cmd_export_lut(
                 &film,
                 paper.as_deref(),
+                scan_film,
                 size,
                 input_encoding,
                 &output,
@@ -532,6 +537,7 @@ fn cmd_list_profiles(data_dir: &Path) {
 fn cmd_export_lut(
     film_name: &str,
     paper_name: Option<&str>,
+    scan_film: bool,
     size: u32,
     input_encoding: LutInputEncoding,
     output: &Path,
@@ -540,24 +546,32 @@ fn cmd_export_lut(
     let film = profile::load_profile_by_name(data_dir, film_name)
         .with_context(|| format!("loading film profile: {film_name}"))?;
 
-    let print_stock = if let Some(p) = paper_name {
+    let print_stock = if scan_film {
+        film_name.to_string()
+    } else if let Some(p) = paper_name {
         p.to_string()
     } else if let Some(ref target) = film.info.target_print {
         target.clone()
     } else {
-        bail!("no paper specified and film has no target_print");
+        bail!("no paper specified and film has no target_print. Use --paper or --scan-film");
     };
     let print = profile::load_profile_by_name(data_dir, &print_stock)
         .with_context(|| format!("loading print profile: {print_stock}"))?;
 
+    let output_name = if scan_film {
+        "direct scan"
+    } else {
+        &print_stock
+    };
     let mut params = RuntimeParams::default();
+    params.io.scan_film = scan_film;
     params.io.input_color_space = input_encoding.color_space().name().into();
     // Native V-Log code 1.0 has eight stops of headroom above 18% gray.
     params.io.input_cctf_decoding = !matches!(input_encoding, LutInputEncoding::LinearProphoto);
     let pipeline = LutPipeline::new(film, print, params, data_dir)
         .map_err(anyhow::Error::msg)
         .with_context(|| {
-            format!("initializing calibrated LUT pipeline for {film_name} / {print_stock}")
+            format!("initializing calibrated LUT pipeline for {film_name} / {output_name}")
         })?;
 
     // Flatten the cube as a 2D image with red as the fastest-varying axis.
@@ -590,7 +604,7 @@ fn cmd_export_lut(
     )?;
     writeln!(
         &mut cube_data,
-        "TITLE \"spektrafilm {film_name} -> {print_stock}\""
+        "TITLE \"spektrafilm {film_name} -> {output_name}\""
     )?;
     writeln!(&mut cube_data, "LUT_3D_SIZE {size}")?;
     writeln!(&mut cube_data, "DOMAIN_MIN 0.0 0.0 0.0")?;

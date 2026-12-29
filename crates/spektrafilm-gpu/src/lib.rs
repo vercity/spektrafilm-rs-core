@@ -1,4 +1,5 @@
 pub mod cpu_backend;
+#[cfg(any(feature = "wgpu-backend", feature = "cuda-backend"))]
 mod optical_blur;
 #[cfg(feature = "cuda-backend")]
 pub mod cuda_backend;

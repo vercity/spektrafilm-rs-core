@@ -41,14 +41,8 @@ pub fn compute_random_glare_amount(
         .collect();
 
     if blur > 0.0 {
-        // 2D gaussian filter via our 3-channel image kernel; broadcast scalar field to RGB.
-        let mut img = ImageBuf::from_data(
-            width,
-            height,
-            glare.iter().flat_map(|&v| [v, v, v]).collect(),
-        );
-        img = gaussian::gaussian_blur(&img, blur);
-        glare = img.extract_channel(0);
+        // The RGB kernel runs this identical operation on three copies.
+        gaussian::gaussian_blur_channel_in_place(&mut glare, width, height, from_f32(blur));
     }
 
     // Divide by 100 (CC-style fraction).
@@ -114,13 +108,12 @@ pub fn add_glare(
 
     // Blur the glare map
     if blur > 0.0 {
-        let mut glare_img = ImageBuf::from_data(
+        gaussian::gaussian_blur_channel_in_place(
+            &mut glare_map,
             xyz.width,
             xyz.height,
-            glare_map.iter().flat_map(|&v| [v, v, v]).collect(),
+            from_f32(blur),
         );
-        glare_img = gaussian::gaussian_blur(&glare_img, blur);
-        glare_map = glare_img.extract_channel(0);
     }
 
     // Apply: xyz += glare_amount * illuminant_xyz / 100
@@ -139,4 +132,32 @@ pub fn add_glare(
     }
 
     result
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn scalar_glare_matches_rgb_before_division_for_both_filter_kernels() {
+        let (width, height, seed) = (23, 17, 42);
+        let (percent, roughness) = (0.03_f32, 0.7_f32);
+        let m = f64::from(percent);
+        let s = f64::from(percent * roughness);
+        let variance = (1.0 + s * s / (m * m)).ln();
+        let dist = LogNormal::new(m.ln() - variance / 2.0, variance.sqrt()).unwrap();
+        let mut rng = StdRng::seed_from_u64(seed);
+        let mut broadcast = ImageBuf::new(width, height);
+        for pixel in broadcast.pixels_mut() {
+            pixel.fill(from_f64(dist.sample(&mut rng)));
+        }
+        for sigma in [0.0, 0.5, 3.0, 7.25] {
+            let old = gaussian::gaussian_blur(&broadcast, sigma);
+            let actual =
+                compute_random_glare_amount(width, height, percent, roughness, sigma, seed);
+            for (v, expected) in actual.iter().zip(old.extract_channel(0)) {
+                assert_eq!(v.to_bits(), (expected * from_f64(1.0 / 100.0)).to_bits());
+            }
+        }
+    }
 }

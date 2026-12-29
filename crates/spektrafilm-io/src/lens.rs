@@ -2,7 +2,12 @@ use std::{cmp::Reverse, sync::OnceLock};
 
 use anyhow::{Context, Result};
 use lensfun::{Camera, Database, Lens};
-use rawler::{decoders::RawDecodeParams, formats::tiff::Rational, rawsource::RawSource};
+use rawler::{
+    decoders::{RawDecodeParams, WellKnownIFD},
+    formats::tiff::Rational,
+    rawsource::RawSource,
+    tags::ExifTag,
+};
 use spektrafilm_math::{
     image::ImageBuf,
     precision::{Scalar, from_f64, to_f64},
@@ -15,12 +20,48 @@ use correction::Correction;
 
 static DATABASE: OnceLock<Result<Database, lensfun::Error>> = OnceLock::new();
 
+struct Calibration {
+    crop: f32,
+    lens: &'static Lens,
+    focal: f32,
+    aperture: f32,
+}
+
 pub(crate) fn apply(source: &RawSource, image: &mut ImageBuf) -> Result<()> {
-    let Ok(metadata) = rawler::get_decoder(source)
-        .and_then(|decoder| decoder.raw_metadata(source, &RawDecodeParams::default()))
-    else {
-        return Ok(());
+    match calibration(source)? {
+        Some(c) => correct(image, c.crop, c.lens, c.focal, c.aperture),
+        None if cfg!(target_os = "ios") => {
+            anyhow::bail!("RAW image has no matching Lensfun calibration")
+        }
+        None => Ok(()),
+    }
+}
+
+pub(crate) fn has_calibration(source: &RawSource) -> Result<bool> {
+    Ok(calibration(source)?.is_some())
+}
+
+// Capability probing and rendering use exactly the same camera, lens and focal match.
+fn calibration(source: &RawSource) -> Result<Option<Calibration>> {
+    let Ok(decoder) = rawler::get_decoder(source) else {
+        return Ok(None);
     };
+    let Ok(mut metadata) = decoder.raw_metadata(source, &RawDecodeParams::default()) else {
+        return Ok(None);
+    };
+    // Rawler's DNG reader extracts focal length but omits standard LensModel/LensMake.
+    // Look up the original EXIF strings before asking Lensfun for a camera/lens pair.
+    if metadata.exif.lens_model.is_none()
+        && let Ok(Some(exif)) = decoder.ifd(WellKnownIFD::Exif)
+    {
+        let string = |tag| {
+            exif.get_entry(tag)
+                .and_then(|value| value.as_string())
+                .cloned()
+        };
+        metadata.exif.lens_model = string(ExifTag::LensModel);
+        metadata.exif.lens_make = string(ExifTag::LensMake);
+    }
     let exif = &metadata.exif;
     let (Some(model), Some(focal)) = (
         exif.lens_model
@@ -29,20 +70,43 @@ pub(crate) fn apply(source: &RawSource, image: &mut ImageBuf) -> Result<()> {
             .filter(|model| !model.is_empty()),
         positive(exif.focal_length),
     ) else {
-        return Ok(());
+        return Ok(None);
     };
     let aperture = positive(exif.fnumber).unwrap_or(0.0);
     if metadata.make.trim().is_empty() || metadata.model.trim().is_empty() {
-        return Ok(());
+        return Ok(None);
     }
     let database = DATABASE
         .get_or_init(Database::load_bundled)
         .as_ref()
         .context("loading the bundled Lensfun database")?;
-    let cameras = database.find_cameras(Some(metadata.make.trim()), metadata.model.trim());
+    let mut cameras = database.find_cameras(Some(metadata.make.trim()), metadata.model.trim());
+    if cfg!(target_os = "ios") {
+        let maker = metadata.make.trim();
+        let model = metadata.model.trim();
+        cameras.retain(|camera| {
+            (camera.maker.eq_ignore_ascii_case(maker)
+                || camera
+                    .maker_localized
+                    .values()
+                    .any(|s| s.eq_ignore_ascii_case(maker)))
+                && (camera.model.eq_ignore_ascii_case(model)
+                    || camera
+                        .model_localized
+                        .values()
+                        .any(|s| s.eq_ignore_ascii_case(model)))
+        });
+    }
     let Some(camera) = cameras.first() else {
-        return Ok(());
+        return Ok(None);
     };
+    if cfg!(target_os = "ios")
+        && cameras.iter().skip(1).any(|other| {
+            other.mount != camera.mount || (other.crop_factor - camera.crop_factor).abs() > 0.001
+        })
+    {
+        return Ok(None);
+    }
     let Some(lens) = select_lens(
         database,
         camera,
@@ -51,9 +115,14 @@ pub(crate) fn apply(source: &RawSource, image: &mut ImageBuf) -> Result<()> {
         focal,
         aperture,
     ) else {
-        return Ok(());
+        return Ok(None);
     };
-    correct(image, camera.crop_factor, lens, focal, aperture)
+    Ok(Some(Calibration {
+        crop: camera.crop_factor,
+        lens,
+        focal,
+        aperture,
+    }))
 }
 
 fn positive(value: Option<Rational>) -> Option<f32> {
@@ -70,6 +139,62 @@ fn select_lens<'a>(
     aperture: f32,
 ) -> Option<&'a Lens> {
     let matched = database.find_lenses(Some(camera), model);
+    if cfg!(target_os = "ios") {
+        // Lensfun can return multiple calibrations for the same named lens and mount.
+        // Require a named match and valid focal coverage, then prefer the calibration
+        // closest to this sensor's crop factor. Equal best matches stay unresolved.
+        let mut candidates: Vec<_> = matched
+            .into_iter()
+            .filter(|lens| {
+                let same_model = lens.model.eq_ignore_ascii_case(model)
+                    || lens
+                        .model_localized
+                        .values()
+                        .any(|name| name.eq_ignore_ascii_case(model));
+                let same_maker = maker.is_none_or(|make| {
+                    lens.maker.eq_ignore_ascii_case(make.trim())
+                        || lens
+                            .maker_localized
+                            .values()
+                            .any(|name| name.eq_ignore_ascii_case(make.trim()))
+                });
+                let mut low = lens.focal_min;
+                let mut high = lens.focal_max;
+                if low <= 0.0 || high <= 0.0 {
+                    // Many database profiles omit the nominal range and supply only measurements.
+                    let measured = lens
+                        .calib_distortion
+                        .iter()
+                        .map(|c| c.focal)
+                        .chain(lens.calib_tca.iter().map(|c| c.focal))
+                        .chain(lens.calib_vignetting.iter().map(|c| c.focal));
+                    (low, high) =
+                        measured.fold((f32::INFINITY, 0_f32), |(a, b), x| (a.min(x), b.max(x)));
+                }
+                same_model
+                    && same_maker
+                    && (low..=high).contains(&focal)
+                    && (lens.interpolate_distortion(focal).is_some_and(|value| {
+                        !matches!(value.model, lensfun::DistortionModel::None)
+                    }) || lens
+                        .interpolate_tca(focal)
+                        .is_some_and(|value| !matches!(value.model, lensfun::TcaModel::None))
+                        || (aperture > 0.0
+                            && lens
+                                .interpolate_vignetting(focal, aperture, 1000.0)
+                                .is_some_and(|value| {
+                                    !matches!(value.model, lensfun::VignettingModel::None)
+                                })))
+            })
+            .collect();
+        let distance = |lens: &Lens| (lens.crop_factor - camera.crop_factor).abs();
+        candidates.sort_by(|a, b| distance(a).total_cmp(&distance(b)));
+        let best = *candidates.first()?;
+        return (!candidates
+            .get(1)
+            .is_some_and(|other| (distance(best) - distance(other)).abs() < 0.001))
+        .then_some(best);
+    }
     matched
         .into_iter()
         .enumerate()

@@ -21,11 +21,17 @@ use exr::prelude::{
 use image::{DynamicImage, ImageDecoder, ImageEncoder, ImageFormat, ImageReader};
 use spektrafilm_math::{
     image::ImageBuf,
-    precision::{from_f32, from_f64, to_f32, to_f64},
+    precision::{Scalar, from_f32, from_f64, to_f32, to_f64},
 };
 use tiff::{
-    encoder::{Compression, DeflateLevel, TiffEncoder, colortype},
-    tags::Tag,
+    encoder::{
+        Compression, DeflateLevel, DirectoryEncoder, Rational, TiffEncoder, TiffKindStandard,
+        TiffValue, colortype,
+        compression::{CompressionAlgorithm, Deflate},
+    },
+    tags::{
+        CompressionMethod, PhotometricInterpretation, Predictor, ResolutionUnit, SampleFormat, Tag,
+    },
 };
 
 pub use color::RasterColor;
@@ -205,11 +211,15 @@ fn quantize8(image: &ImageBuf) -> Vec<u8> {
         .collect()
 }
 
-fn quantize16(image: &ImageBuf) -> impl Iterator<Item = u16> + '_ {
-    image
-        .data
+fn quantize16(samples: &[Scalar]) -> impl Iterator<Item = u16> + '_ {
+    samples
         .iter()
         .map(|&v| (to_f64(v).clamp(0.0, 1.0) * 65535.0) as u16)
+}
+
+// Match tiff 0.10's default strip geometry, including the final partial strip.
+pub fn tiff_strip_rows(width: u32, depth: u8) -> u32 {
+    1_000_000u64.div_ceil(u64::from(width) * 3 * u64::from(depth / 8)) as u32
 }
 
 fn write_tiff(
@@ -225,26 +235,71 @@ fn write_tiff(
     let directory_tags =
         metadata.write_subdirectories(&mut encoder, image.width, image.height, color)?;
 
-    macro_rules! write_samples {
-        ($format:ty, $data:expr) => {{
-            let mut output = encoder.new_image::<$format>(image.width, image.height)?;
-            let directory = output.encoder();
-            metadata.write_root(directory, directory_tags)?;
-            if let Some(icc) = icc {
-                directory.write_tag(Tag::IccProfile, icc)?;
-            }
-            metadata.write_tiff_packets(directory, color)?;
-            output.write_data($data)?;
-        }};
-    }
+    let root = |directory: &mut DirectoryEncoder<'_, _, TiffKindStandard>| -> Result<()> {
+        metadata.write_root(directory, directory_tags)?;
+        if let Some(icc) = icc {
+            directory.write_tag(Tag::IccProfile, icc)?;
+        }
+        metadata.write_tiff_packets(directory, color)?;
+        Ok(())
+    };
+    if depth == 8 {
+        let mut output = encoder.new_image::<colortype::RGB8>(image.width, image.height)?;
+        root(output.encoder())?;
+        output.write_data(&quantize8(image))?;
+    } else {
+        // In tiff 0.10 only ImageEncoder::write_data enables its compressor.
+        // Direct write_strip calls would emit raw bytes tagged as Deflate.
+        // Use the same compressor and native-endian TiffValue slices per strip.
+        let mut dir = encoder.image_directory()?;
+        let rows = tiff_strip_rows(image.width, depth);
+        let format = if depth == 16 {
+            SampleFormat::Uint
+        } else {
+            SampleFormat::IEEEFP
+        };
+        dir.write_tag(Tag::ImageWidth, image.width)?;
+        dir.write_tag(Tag::ImageLength, image.height)?;
+        dir.write_tag(Tag::Compression, CompressionMethod::Deflate.to_u16())?;
+        dir.write_tag(Tag::Predictor, Predictor::None.to_u16())?;
+        dir.write_tag(Tag::BitsPerSample, &[u16::from(depth); 3][..])?;
+        dir.write_tag(Tag::SampleFormat, &[format.to_u16(); 3][..])?;
+        dir.write_tag(
+            Tag::PhotometricInterpretation,
+            PhotometricInterpretation::RGB.to_u16(),
+        )?;
+        dir.write_tag(Tag::RowsPerStrip, rows)?;
+        dir.write_tag(Tag::SamplesPerPixel, 3u16)?;
+        dir.write_tag(Tag::XResolution, Rational { n: 1, d: 1 })?;
+        dir.write_tag(Tag::YResolution, Rational { n: 1, d: 1 })?;
+        dir.write_tag(Tag::ResolutionUnit, ResolutionUnit::None.to_u16())?;
+        root(&mut dir)?;
 
-    match depth {
-        8 => write_samples!(colortype::RGB8, &quantize8(image)),
-        16 => write_samples!(colortype::RGB16, &quantize16(image).collect::<Vec<_>>()),
-        _ => write_samples!(
-            colortype::RGB32Float,
-            &image.data.iter().copied().map(to_f32).collect::<Vec<_>>()
-        ),
+        let mut compressor = Deflate::with_level(DeflateLevel::Fast);
+        let (mut offsets, mut sizes) = (Vec::<u32>::new(), Vec::<u32>::new());
+        let (mut integers, mut floats, mut compressed) = (Vec::new(), Vec::new(), Vec::new());
+        let samples = image.width as usize * 3 * rows.min(image.height) as usize;
+        for strip in image.data.chunks(samples) {
+            let bytes = if depth == 16 {
+                integers.clear();
+                integers.extend(quantize16(strip));
+                integers.as_slice().data()
+            } else if size_of::<Scalar>() == size_of::<f32>() {
+                strip.data()
+            } else {
+                // Only builds with a double-precision pixel pipeline need conversion.
+                floats.clear();
+                floats.extend(strip.iter().copied().map(to_f32));
+                floats.as_slice().data()
+            };
+            compressed.clear();
+            compressor.write_to(&mut compressed, &bytes)?;
+            offsets.push(u32::try_from(dir.write_data(compressed.as_slice())?)?);
+            sizes.push(u32::try_from(compressed.len())?);
+        }
+        dir.write_tag(Tag::StripOffsets, offsets.as_slice())?;
+        dir.write_tag(Tag::StripByteCounts, sizes.as_slice())?;
+        dir.finish()?;
     }
     metadata.write_thumbnail(&mut encoder)?;
     file.flush()?;
@@ -286,7 +341,7 @@ fn write_png(
     if depth == 8 {
         output.write_image_data(&quantize8(image))?;
     } else {
-        let bytes = quantize16(image)
+        let bytes = quantize16(&image.data)
             .flat_map(u16::to_be_bytes)
             .collect::<Vec<_>>();
         output.write_image_data(&bytes)?;

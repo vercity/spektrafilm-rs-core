@@ -615,12 +615,7 @@ pub fn apply_diffusion_filter_um(
     let w = image.width as usize;
     let h = image.height as usize;
 
-    // Kernel radius: 8·λ_max captures 99.95% of a 2D exponential's energy.
-    let bloom_max_px = bloom_max_lambda_um(&cfg) * df.spatial_scale / pixel_size_um;
-    let mut radius = (8.0 * bloom_max_px).max(5.0).ceil() as usize;
-    let cap = (h.min(w) / 2).saturating_sub(1).max(1);
-    radius = radius.min(cap);
-    let k = 2 * radius + 1;
+    let k = filter_kernel_side(w, h, &cfg, df, pixel_size_um);
 
     let psf = diffusion_filter_psf(k, &cfg, df.spatial_scale, pixel_size_um, df.halo_warmth);
 
@@ -637,6 +632,40 @@ pub fn apply_diffusion_filter_um(
     out
 }
 
+fn filter_kernel_side(
+    w: usize,
+    h: usize,
+    cfg: &FamilyShape,
+    df: &DiffusionFilter,
+    pixel_size_um: f64,
+) -> usize {
+    // Kernel radius: 8·λ_max captures 99.95% of a 2D exponential's energy.
+    let bloom_max_px = bloom_max_lambda_um(cfg) * df.spatial_scale / pixel_size_um;
+    let mut radius = (8.0 * bloom_max_px).max(5.0).ceil() as usize;
+    let cap = (h.min(w) / 2).saturating_sub(1).max(1);
+    radius = radius.min(cap);
+    2 * radius + 1
+}
+
+/// (three complex FFT planes, three real PSF planes). One channel at a time.
+/// Uses the same physical radius and transform lengths as convolve2d_reflect.
+pub fn diffusion_workspace(w: u32, h: u32, df: &DiffusionFilter, pixel_size_um: f64) -> (u64, u64) {
+    use spektrafilm_math::fft_conv::next_fast_len;
+    let Some(base) = family_shape(df.family) else {
+        return (0, 0);
+    };
+    if df.strength <= 0.0
+        || df.spatial_scale <= 0.0
+        || strength_to_scatter(df.strength, base.total_gain) <= 0.0
+    {
+        return (0, 0);
+    }
+    let cfg = resolve_family_cfg(base, df);
+    let k = filter_kernel_side(w as usize, h as usize, &cfg, df, pixel_size_um);
+    let axis = |n: u32| next_fast_len(n as usize + 4 * (k / 2)) as u64;
+    (48 * axis(w) * axis(h), 24 * k as u64 * k as u64)
+}
+
 /// Highlight-boost tone curve. Port of Python `boost_highlights`
 /// (numba_boost_hightlights.py): reconstructs pre-clip highlight irradiance
 /// before scatter/halation. Identity below `midgray·2^protect_ev`; above it
@@ -649,10 +678,22 @@ pub fn boost_highlights(
     boost_range: f64,
     protect_ev: f64,
 ) -> ImageBuf {
+    let mut out = image.clone();
+    boost_highlights_in_place(&mut out, boost_ev, boost_range, protect_ev);
+    out
+}
+
+/// Measure the entire linear frame once, before the first spatial operator.
+pub fn boost_highlights_in_place(
+    image: &mut ImageBuf,
+    boost_ev: f64,
+    boost_range: f64,
+    protect_ev: f64,
+) {
     use rayon::prelude::*;
     const MIDGRAY: f64 = 0.184;
     if boost_ev == 0.0 {
-        return image.clone();
+        return;
     }
     let max_raw = image
         .data
@@ -660,24 +701,24 @@ pub fn boost_highlights(
         .map(|&v| v as f64)
         .fold(f64::NEG_INFINITY, f64::max);
     if max_raw == 0.0 {
-        return ImageBuf::new(image.width, image.height);
+        image.data.fill(ZERO);
+        return;
     }
     let raw_x0 = (MIDGRAY * 2f64.powf(protect_ev)).clamp(0.0, max_raw);
     if raw_x0 == max_raw {
-        return image.clone();
+        return;
     }
     let a = 28f64.powf(1.0 - boost_range);
     let x0 = raw_x0 / max_raw;
     let denom = (a * (1.0 - x0)).exp() - a * (1.0 - x0) - 1.0;
     if denom <= 0.0 {
-        return image.clone();
+        return;
     }
     let k = (2f64.powf(boost_ev) - 1.0) / denom;
     let inv_max_raw = 1.0 / max_raw;
     let boost_scale = k * max_raw;
 
-    let mut out = image.clone();
-    out.data.par_iter_mut().for_each(|v| {
+    image.data.par_iter_mut().for_each(|v| {
         let xv = *v as f64;
         let nv = if xv <= raw_x0 {
             xv
@@ -687,7 +728,6 @@ pub fn boost_highlights(
         };
         *v = from_f64(nv);
     });
-    out
 }
 
 /// Downsample an image by an integer factor via box (area) averaging.
@@ -997,3 +1037,6 @@ mod tests {
         assert_eq!(result.get(3, 3)[2], from_f64(1.25));
     }
 }
+
+mod pyramid;
+pub use pyramid::{diffuse_v2, diffusion_v2_workspace};

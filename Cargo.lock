@@ -3869,6 +3869,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "spektrafilm-ios"
+version = "0.1.2"
+dependencies = [
+ "anyhow",
+ "half",
+ "rayon",
+ "serde_json",
+ "spektrafilm-core",
+ "spektrafilm-gpu",
+ "spektrafilm-io",
+ "spektrafilm-math",
+]
+
+[[package]]
 name = "spektrafilm-math"
 version = "0.1.2"
 dependencies = [

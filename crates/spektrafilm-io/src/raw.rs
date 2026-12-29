@@ -183,6 +183,19 @@ pub fn decode_with_options(path: &Path, options: DevelopOptions) -> Result<Image
     Ok(image)
 }
 
+/// Query the same EXIF and calibrated profile used by the native DNG decoder.
+pub fn has_lens_calibration(path: &Path) -> Result<bool> {
+    let source =
+        RawSource::new(path).with_context(|| format!("opening RAW metadata {}", path.display()))?;
+    crate::lens::has_calibration(&source)
+}
+
+/// Apply the same white-point adaptation to externally demosaiced, daylight-balanced ACES2065-1.
+pub fn adapt_daylight_aces(image: &mut ImageBuf, white_balance: WhiteBalance) -> Result<()> {
+    apply_white_balance(image, white_balance.adaptation()?);
+    Ok(())
+}
+
 fn apply_white_balance(image: &mut ImageBuf, adaptation: Option<[[f64; 3]; 3]>) {
     if let Some(matrix) = adaptation {
         image.data.par_chunks_exact_mut(3).for_each(|rgb| {

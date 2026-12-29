@@ -2,6 +2,7 @@ mod debug_compare;
 pub mod filming;
 pub mod printing;
 pub mod scanning;
+mod spectral_lut;
 
 use spektrafilm_math::image::ImageBuf;
 

@@ -19,6 +19,66 @@ pub fn gaussian_blur_channel_reflect_in_place(data: &mut [Scalar], w: u32, h: u3
     blur_channel::<true>(data, w, h, sigma);
 }
 
+/// Full-channel recursive path with the original replicated boundaries and
+/// operation order. No transpose or full-size image scratch. Small sigmas
+/// follow the existing reflected FIR dispatch.
+pub fn gaussian_blur_channel_iir_in_place(data: &mut [Scalar], w: u32, h: u32, sigma: Scalar) {
+    if sigma < from_f64(3.0) {
+        return gaussian_blur_channel_reflect_in_place(data, w, h, sigma);
+    }
+    let (w, h) = (w as usize, h as usize);
+    assert_eq!(data.len(), w * h);
+    if data.is_empty() {
+        return;
+    }
+    let [a, b1, b2, b3] = iir_coefficients(sigma);
+    data.par_chunks_exact_mut(w).for_each(|row| {
+        let mut state = [row[0]; 3];
+        for v in &mut *row {
+            *v = a * *v + b1 * state[0] + b2 * state[1] + b3 * state[2];
+            state = [*v, state[0], state[1]];
+        }
+        state = [row[w - 1]; 3];
+        for v in row.iter_mut().rev() {
+            *v = a * *v + b1 * state[0] + b2 * state[1] + b3 * state[2];
+            state = [*v, state[0], state[1]];
+        }
+    });
+
+    // Split each row into the same disjoint column groups, preserving the
+    // dependency along y. Only slice descriptors and three short histories
+    // per worker are needed. Applying a pass includes its boundary sample.
+    const LANES: usize = 256;
+    let mut strips = (0..w.div_ceil(LANES))
+        .map(|_| Vec::with_capacity(h))
+        .collect::<Vec<_>>();
+    for row in data.chunks_exact_mut(w) {
+        for (strip, span) in strips.iter_mut().zip(row.chunks_mut(LANES)) {
+            strip.push(span);
+        }
+    }
+    strips.into_par_iter().for_each(|mut rows| {
+        let len = rows[0].len();
+        let mut state = [[ZERO; LANES]; 3];
+        for pass in 0..2 {
+            if pass == 1 {
+                rows.reverse();
+            }
+            for history in &mut state {
+                history[..len].copy_from_slice(rows[0]);
+            }
+            for row in &mut rows {
+                for (x, v) in row.iter_mut().enumerate() {
+                    *v = a * *v + b1 * state[0][x] + b2 * state[1][x] + b3 * state[2][x];
+                    state[2][x] = state[1][x];
+                    state[1][x] = state[0][x];
+                    state[0][x] = *v;
+                }
+            }
+        }
+    });
+}
+
 fn blur_channel<const REFLECT: bool>(data: &mut [Scalar], w: u32, h: u32, sigma: Scalar) {
     let wu = w as usize;
     let hu = h as usize;
@@ -32,6 +92,54 @@ fn blur_channel<const REFLECT: bool>(data: &mut [Scalar], w: u32, h: u32, sigma:
     let horizontal_first = !REFLECT || sigma >= from_f64(3.0);
     blur_1d_parallel::<REFLECT>(data, &mut tmp, wu, hu, sigma, horizontal_first);
     blur_1d_parallel::<REFLECT>(&tmp, data, wu, hu, sigma, !horizontal_first);
+}
+
+/// Aggregate grain uses replicated edges and the horizontal pass first.
+/// Iterate taps outside the contiguous spans to vectorize without reordering
+/// any one pixel's sum. Wide kernels never allocate a transposed plane.
+pub fn gaussian_blur_channel_replicated_in_place(
+    data: &mut [Scalar],
+    w: u32,
+    h: u32,
+    sigma: Scalar,
+) {
+    if sigma >= from_f64(3.0) {
+        return gaussian_blur_channel_iir_in_place(data, w, h, sigma);
+    }
+    let (w, h) = (w as usize, h as usize);
+    assert_eq!(data.len(), w * h);
+    let r = (from_f64(3.0) * sigma + from_f64(0.5)) as usize;
+    if data.is_empty() || r == 0 {
+        return;
+    }
+    let taps = make_gaussian_kernel(sigma, r);
+    let mut tmp = vec![ZERO; data.len()];
+    tmp.par_chunks_exact_mut(w)
+        .zip(data.par_chunks_exact(w))
+        .for_each_init(
+            || vec![ZERO; w + 2 * r],
+            |padded, (dst, src)| {
+                padded[..r].fill(src[0]);
+                padded[r..r + w].copy_from_slice(src);
+                padded[r + w..].fill(src[w - 1]);
+                for (i, &weight) in taps.iter().enumerate() {
+                    for (v, &sample) in dst.iter_mut().zip(&padded[i..i + w]) {
+                        *v += sample * weight;
+                    }
+                }
+            },
+        );
+    data.par_chunks_exact_mut(w)
+        .enumerate()
+        .for_each(|(y, dst)| {
+            dst.fill(ZERO);
+            for (i, &weight) in taps.iter().enumerate() {
+                let j = edge_index::<false>((y + i) as isize - r as isize, h);
+                for (v, &sample) in dst.iter_mut().zip(&tmp[j * w..][..w]) {
+                    *v += sample * weight;
+                }
+            }
+        });
 }
 
 /// Python scatter-tail fit. Pairs are amplitude and ratio of Gaussian σ to
@@ -201,14 +309,7 @@ fn edge_index<const REFLECT: bool>(index: isize, len: usize) -> usize {
 ///
 /// Reference: I.T. Young, L.J. van Vliet, "Recursive implementation of the
 /// Gaussian filter", Signal Processing 44 (1995) 139-151.
-fn iir_blur_1d(
-    src: &[Scalar],
-    dst: &mut [Scalar],
-    w: usize,
-    h: usize,
-    sigma: Scalar,
-    horizontal: bool,
-) {
+fn iir_coefficients(sigma: Scalar) -> [Scalar; 4] {
     // Compute IIR coefficients (Young-van Vliet, 3rd order)
     let q = if sigma >= from_f64(2.5) {
         from_f64(0.98711) * sigma - from_f64(0.96330)
@@ -225,7 +326,18 @@ fn iir_blur_1d(
     let b2 = -(from_f64(1.4281) * q2 + from_f64(1.26661) * q3) / b0;
     let b3 = (from_f64(0.422205) * q3) / b0;
     let a = from_f64(1.0) - b1 - b2 - b3;
+    [a, b1, b2, b3]
+}
 
+fn iir_blur_1d(
+    src: &[Scalar],
+    dst: &mut [Scalar],
+    w: usize,
+    h: usize,
+    sigma: Scalar,
+    horizontal: bool,
+) {
+    let [a, b1, b2, b3] = iir_coefficients(sigma);
     if horizontal {
         dst.par_chunks_exact_mut(w)
             .enumerate()
@@ -334,6 +446,36 @@ fn make_gaussian_kernel(sigma: Scalar, radius: usize) -> Vec<Scalar> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn in_place_iir_preserves_both_recurrences_including_short_rows() {
+        for (w, h) in [(1, 1), (1, 13), (33, 1), (254, 7), (256, 48), (769, 139)] {
+            for sigma in [0.17, 0.65, 2.99, 3.0, 5.125, 18.25, 96.5] {
+                let mut src = (0..w * h)
+                    .map(|i| from_f64(((31 * i + 11) % 53) as f64 * 0.125 - 2.0))
+                    .collect::<Vec<_>>();
+                let mut reference = src.clone();
+                let mut replicated = src.clone();
+                gaussian_blur_channel_in_place(&mut reference, w, h, from_f64(sigma));
+                gaussian_blur_channel_replicated_in_place(&mut replicated, w, h, from_f64(sigma));
+                assert!(
+                    reference
+                        .iter()
+                        .zip(replicated)
+                        .all(|(a, b)| a.to_bits() == b.to_bits())
+                );
+                reference.copy_from_slice(&src);
+                gaussian_blur_channel_reflect_in_place(&mut reference, w, h, from_f64(sigma));
+                gaussian_blur_channel_iir_in_place(&mut src, w, h, from_f64(sigma));
+                assert!(
+                    reference
+                        .iter()
+                        .zip(src)
+                        .all(|(a, b)| a.to_bits() == b.to_bits())
+                );
+            }
+        }
+    }
 
     #[test]
     fn test_gaussian_kernel_normalized() {

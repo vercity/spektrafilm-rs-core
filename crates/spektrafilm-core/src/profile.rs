@@ -138,6 +138,53 @@ pub struct ProfileData {
         skip_serializing_if = "Vec::is_empty"
     )]
     pub development_time: Vec<f64>,
+    /// Ordered density columns for explicitly profiled push/pull conditions.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub development_conditions: Vec<DevelopmentCondition>,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+pub struct DevelopmentCondition {
+    pub stops: f64,
+    pub minutes: Option<f64>,
+    pub basis: String,
+}
+
+impl ProfileData {
+    fn default_development_column(&self) -> usize {
+        self.development_conditions
+            .iter()
+            .position(|c| c.stops == 0.0)
+            .unwrap_or_else(|| development_time_index(&self.development_time, None))
+    }
+
+    pub(crate) fn development_column(
+        &self,
+        minutes: Option<f64>,
+        stops: Option<f64>,
+    ) -> Result<usize, String> {
+        if let Some(stops) = stops {
+            if minutes.is_some() {
+                return Err("specify development stops or minutes once".into());
+            }
+            return self
+                .development_conditions
+                .iter()
+                .position(|c| c.stops == stops)
+                .ok_or_else(|| format!("unavailable film development condition: {stops} EV"));
+        }
+        if self.development_conditions.is_empty() {
+            return Ok(development_time_index(&self.development_time, minutes));
+        }
+        if let Some(minutes) = minutes {
+            return self
+                .development_conditions
+                .iter()
+                .position(|c| c.minutes == Some(minutes))
+                .ok_or_else(|| format!("unavailable film development time: {minutes} min"));
+        }
+        Ok(self.default_development_column())
+    }
 }
 
 /// Sum-of-CDFs parametric model of a profile's density curves.
@@ -401,7 +448,7 @@ pub fn load_profile(path: &Path) -> Result<Profile, ProfileError> {
     // Resolve the default base+fog column so the field is usable straight
     // after load. `resolve_for_render` re-selects it for B&W development-time
     // families when a specific time is requested.
-    let idx = development_time_index(&profile.data.development_time, None);
+    let idx = profile.data.default_development_column();
     profile.data.base_density = base_density_column(&profile.data.base_density_rows, idx);
     Ok(profile)
 }
@@ -434,8 +481,11 @@ pub fn save_profile(path: &Path, profile: &Profile) -> Result<(), ProfileError> 
 
 /// Load a profile by stock name from a data directory.
 pub fn load_profile_by_name(data_dir: &Path, stock: &str) -> Result<Profile, ProfileError> {
-    let path = data_dir.join("profiles").join(format!("{stock}.json"));
-    load_profile(&path)
+    load_profile(&profile_path(data_dir, stock))
+}
+
+pub(crate) fn profile_path(data_dir: &Path, stock: &str) -> std::path::PathBuf {
+    data_dir.join("profiles").join(format!("{stock}.json"))
 }
 
 /// Index into a development-time family: nearest entry to `requested` by
@@ -483,11 +533,18 @@ fn base_density_column(rows: &[Vec<f64>], idx: usize) -> Vec<f64> {
 /// channels, while `channel_density` becomes `[dye, 0, 0]` so every spectral
 /// integration computes exactly the upstream single-channel
 /// `density · dye_spectrum` (the G/B lanes carry no spectral weight).
-pub fn resolve_for_render(mut profile: Profile, development_time: Option<f64>) -> Profile {
+pub fn resolve_for_render(profile: Profile, development_time: Option<f64>) -> Profile {
+    let idx = profile
+        .data
+        .development_column(development_time, None)
+        .unwrap_or_else(|_| profile.data.default_development_column());
+    resolve_development_column(profile, idx)
+}
+
+pub(crate) fn resolve_development_column(mut profile: Profile, idx: usize) -> Profile {
     if !profile.is_bw() {
         return profile;
     }
-    let idx = development_time_index(&profile.data.development_time, development_time);
     let d = &mut profile.data;
 
     // 1. Collapse the development-time family (columns of density_curves,
@@ -516,6 +573,9 @@ pub fn resolve_for_render(mut profile: Profile, development_time: Option<f64>) -
             let i = idx.min(layer.len().saturating_sub(1));
             *layer = vec![layer.get(i).copied().unwrap_or(0.0)];
         }
+    }
+    if let Some(condition) = d.development_conditions.get(idx).cloned() {
+        d.development_conditions = vec![condition];
     }
     if !d.development_time.is_empty() {
         let i = idx.min(d.development_time.len() - 1);
@@ -585,9 +645,34 @@ fn validate_profile(profile: &Profile) -> Result<(), ProfileError> {
         }
     }
     let n_channels = if profile.is_bw() { 1 } else { 3 };
-    // Density curves for B&W index the development-time family.
+    let conditions = &data.development_conditions;
+    if !conditions.is_empty() {
+        if !profile.is_bw()
+            || !data.development_time.is_empty()
+            || conditions.iter().filter(|c| c.stops == 0.0).count() != 1
+        {
+            return Err(ProfileError::Validation("a development condition family requires a monochrome stock and one reference column".into()));
+        }
+        for (idx, c) in conditions.iter().enumerate() {
+            let basis_ok = if c.stops == 0.0 {
+                c.basis == "reference"
+            } else {
+                matches!(c.basis.as_str(), "measured" | "estimated")
+            };
+            if !basis_ok
+                || !c.stops.is_finite()
+                || c.minutes.is_some_and(|m| !m.is_finite() || m <= 0.0)
+                || conditions[..idx].iter().any(|other| other.stops == c.stops)
+            {
+                return Err(ProfileError::Validation(format!(
+                    "invalid development condition at column {idx}"
+                )));
+            }
+        }
+    }
+    // Density curves for B&W index either the measured time axis or the EV conditions.
     let curve_columns = if profile.is_bw() {
-        data.development_time.len().max(1)
+        data.development_time.len().max(conditions.len()).max(1)
     } else {
         n_channels
     };

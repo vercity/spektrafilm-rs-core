@@ -90,6 +90,8 @@ pub fn compute_exposure_correction(
             }
         });
 
+    drop(density_silver);
+
     if diffusion_size_pixel > 0.0 {
         use spektrafilm_math::gaussian::{
             exponential_filter_channel_reflect, gaussian_blur_channel_reflect_in_place,
@@ -120,15 +122,12 @@ pub fn compute_exposure_correction(
         }
     }
 
-    let mut result = log_raw.clone();
-    result
+    correction
         .data
         .par_iter_mut()
-        .zip(correction.data.par_iter())
-        .for_each(|(r, c)| {
-            *r -= c;
-        });
-    result
+        .zip(log_raw.data.par_iter())
+        .for_each(|(c, r)| *c = *r - *c);
+    correction
 }
 
 /// Full DIR coupler density correction pipeline.
@@ -259,4 +258,40 @@ pub fn compute_curves_before_dir(
     }
 
     corrected
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn dir_in_place_subtraction_preserves_exposure_and_reversal_sign() {
+        let log = ImageBuf::from_data(1, 1, vec![-1.25, 0.25, 3.5]);
+        let density = ImageBuf::from_data(1, 1, vec![0.25, 0.5, 0.75]);
+        let matrix = [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]];
+        for positive in [false, true] {
+            let corrected = compute_exposure_correction(
+                &log,
+                &density,
+                [2.0; 3],
+                &matrix,
+                0.0,
+                0.0,
+                0.0,
+                positive,
+                &spektrafilm_gpu::cpu_backend::CpuBackend,
+            );
+            for i in 0..3 {
+                let silver = if positive {
+                    2.0 - density.data[i]
+                } else {
+                    density.data[i]
+                };
+                assert_eq!(
+                    corrected.data[i].to_bits(),
+                    (log.data[i] - silver).to_bits()
+                );
+            }
+        }
+    }
 }

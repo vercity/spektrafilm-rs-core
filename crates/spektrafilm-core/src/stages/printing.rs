@@ -20,7 +20,7 @@ use crate::profile::Profile;
 /// → pixel at (col=k, row=i*steps+j) carries cmy = (x_r[i], x_g[j], x_b[k]).
 /// Running the spectral function on this 2-D image then reshapes back to
 /// a `steps × steps × steps × 3` LUT indexed by `((i, j, k), c)`.
-fn build_lut_grid(steps: usize, data_min: [f64; 3], data_max: [f64; 3]) -> ImageBuf {
+pub(super) fn build_lut_grid(steps: usize, data_min: [f64; 3], data_max: [f64; 3]) -> ImageBuf {
     let mut grid = ImageBuf::new(steps as u32, (steps * steps) as u32);
     let step_inv = (steps - 1) as f64;
     for i in 0..steps {
@@ -176,6 +176,7 @@ pub fn expose_calibrated(
             cmy_film.width,
             cmy_film.height,
         ),
+        &Default::default(),
     )
 }
 
@@ -191,6 +192,40 @@ pub(crate) fn expose_with_pixel_size(
     preflash: [f64; 3],
     bw_print_correction: f64,
     pix_um: f32,
+    session: &crate::calibration::LutSession,
+) -> ImageBuf {
+    expose_band(
+        cmy_film,
+        film,
+        print,
+        params,
+        backend,
+        print_illuminant,
+        exposure_factor,
+        preflash,
+        bw_print_correction,
+        pix_um,
+        session,
+        false,
+        None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn expose_band(
+    cmy_film: &ImageBuf,
+    film: &Profile,
+    print: &Profile,
+    params: &RuntimeParams,
+    backend: &dyn ComputeBackend,
+    print_illuminant: &[f64],
+    exposure_factor: f64,
+    preflash: [f64; 3],
+    bw_print_correction: f64,
+    pix_um: f32,
+    session: &crate::calibration::LutSession,
+    defer_diffusion: bool,
+    gpu: Option<&dyn spektrafilm_math::preview::Compute>,
 ) -> ImageBuf {
     // Python parity — `channel_density` and `base_density` are f64 in the profile JSON.
     let channel_density: Vec<[f64; 3]> = film
@@ -228,7 +263,42 @@ pub(crate) fn expose_with_pixel_size(
     // a `lut_resolution³` grid of cmy values (4913 nodes at the
     // default resolution=17) and PCHIP-interpolate per pixel.
     // Matches Python's `_lut_service.spectral_compute_enlarger`.
-    let mut log_raw_print = if params.settings.use_enlarger_lut {
+    let mut log_raw_print = if params.settings.use_enlarger_lut
+        && params.settings.lut_resolution == 33
+        && !backend.is_gpu()
+    {
+        let project = |image: &ImageBuf| {
+            backend.print_spectral(
+                image,
+                &channel_density,
+                &base_density,
+                print_illuminant,
+                &print_sensitivity,
+                exposure_factor,
+                preflash,
+            )
+        };
+        super::spectral_lut::apply(
+            gpu,
+            session,
+            params,
+            cmy_film,
+            film,
+            Some(print),
+            enlarger_lut_bounds(film, params),
+            &[
+                channel_density.as_flattened(),
+                &base_density,
+                print_illuminant,
+                print_sensitivity.as_flattened(),
+                &[exposure_factor],
+                &preflash,
+            ],
+            |grid| project(grid).data.into_iter().map(|v| v as f64).collect(),
+            |value| value.map(from_f64),
+            project,
+        )
+    } else if params.settings.use_enlarger_lut {
         let (data_min, data_max) = enlarger_lut_bounds(film, params);
         print_spectral_via_lut(
             cmy_film,
@@ -287,6 +357,9 @@ pub(crate) fn expose_with_pixel_size(
                 *out = spektrafilm_math::precision::from_f64(raw * print_exposure * bw);
             }
         });
+        if defer_diffusion {
+            return lin;
+        }
         let dm = edf.to_model();
         lin = if backend.is_gpu() {
             spektrafilm_model::diffusion::apply_diffusion_filter_blur(
@@ -413,6 +486,7 @@ pub(crate) fn process_with_pixel_size(
         preflash,
         bw_print_correction,
         pix_um,
+        &Default::default(),
     );
     super::dump_if_env("SPEKTRAFILM_DUMP_PRINT_LOG_RAW", &log_raw);
     develop(&log_raw, print, params, backend)

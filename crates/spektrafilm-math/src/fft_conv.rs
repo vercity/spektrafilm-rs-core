@@ -87,7 +87,7 @@ pub fn convolve2d_reflect(channel: &[f64], h: usize, w: usize, psf: &[f64], k: u
 /// Smallest integer `>= target` whose only prime factors are 2, 3, 5, 7,
 /// 11 — a "fast" FFT length (matches scipy.fft.next_fast_len). Such sizes
 /// are dense, so the search terminates quickly.
-fn next_fast_len(target: usize) -> usize {
+pub fn next_fast_len(target: usize) -> usize {
     if target <= 6 {
         return target.max(1);
     }

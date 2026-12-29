@@ -300,18 +300,25 @@ pub fn expose(
     )
 }
 
-pub(crate) fn autoexposure_scale(image: &ImageBuf, params: &RuntimeParams) -> f64 {
+/// Reading from the pinned meter, before working crop and resize. Manual EV is separate.
+pub fn resolved_autoexposure_ev(image: &ImageBuf, params: &RuntimeParams) -> Option<f64> {
     if !params.camera.auto_exposure {
-        return 1.0;
+        return None;
+    }
+    if let Some(ev) = params.camera.locked_autoexposure_ev {
+        return Some(ev);
     }
     let rgb_to_xyz = spectral::colorspace_to_xyz_f64(&params.io.input_color_space);
-    let ae_ev = measure_autoexposure_ev_with_cctf(
+    Some(measure_autoexposure_ev_with_cctf(
         image,
         rgb_to_xyz[1],
         &params.camera.auto_exposure_method,
         params.io.input_cctf(),
-    );
-    ae_ev.exp2()
+    ))
+}
+
+pub(crate) fn autoexposure_scale(image: &ImageBuf, params: &RuntimeParams) -> f64 {
+    resolved_autoexposure_ev(image, params).map_or(1.0, f64::exp2)
 }
 
 pub(crate) fn apply_autoexposure_scale(image: &mut ImageBuf, scale: f64) {
@@ -333,6 +340,35 @@ pub(crate) fn expose_working(
     bw_filming_correction: f64,
     pix_um: f32,
     autoexposure_scale: f64,
+) -> ImageBuf {
+    expose_band(
+        image,
+        film,
+        params,
+        backend,
+        tc_lut,
+        mallett_core,
+        front_illuminant,
+        bw_filming_correction,
+        pix_um,
+        autoexposure_scale,
+        false,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn expose_band(
+    image: &ImageBuf,
+    film: &Profile,
+    params: &RuntimeParams,
+    backend: &dyn ComputeBackend,
+    tc_lut: Option<&TcLut>,
+    mallett_core: Option<&[[f64; 3]; 3]>,
+    front_illuminant: &[f32],
+    bw_filming_correction: f64,
+    pix_um: f32,
+    autoexposure_scale: f64,
+    linear_only: bool,
 ) -> ImageBuf {
     let mut rgb = image.clone();
     apply_autoexposure_scale(&mut rgb, autoexposure_scale); // Python meters decoded luminance and applies its scale before decoding
@@ -362,6 +398,12 @@ pub(crate) fn expose_working(
         rgb.clone()
     };
 
+    // All exposure models now own raw. Release the working RGB before spatial effects.
+    drop(rgb);
+
+    if linear_only {
+        return raw;
+    }
     // Order mirrors Python filming: boost → diffusion → lens_blur → halation.
 
     // Highlight boost: reconstruct pre-clip highlight irradiance before the
@@ -427,6 +469,11 @@ pub(crate) fn expose_working(
         );
     }
 
+    log_exposure(&mut raw, bw_filming_correction);
+    raw
+}
+
+pub(crate) fn log_exposure(raw: &mut ImageBuf, bw_filming_correction: f64) {
     // B&W / slide scanner exposure correction (Python applies this last,
     // before the log10). No-op at factor 1.0.
     if bw_filming_correction != 1.0 {
@@ -443,8 +490,19 @@ pub(crate) fn expose_working(
     raw.data.par_iter_mut().for_each(|v| {
         *v = ((*v).max(zero) + eps).log10();
     });
+}
 
-    raw
+/// Query actual CPU eligibility after the pipeline has applied the profile's
+/// channel count and development conditions. No image-sized allocation.
+pub fn uses_layered_grain(params: &RuntimeParams, film: &Profile, pix_um: f32) -> bool {
+    params.film_render.grain.sublayers_active
+        && grain::supports_layered_grain(
+            &spektrafilm_model::density_curves::normalize_density_curves_f64(
+                &film.density_curves_f64(),
+            ),
+            &film.data.density_curves_layers,
+            &layered_grain_params(params, film, pix_um),
+        )
 }
 
 pub(crate) fn layered_grain_params(
@@ -454,6 +512,7 @@ pub(crate) fn layered_grain_params(
 ) -> LayeredGrainParams {
     let grain = &params.film_render.grain;
     LayeredGrainParams {
+        frame_seed: grain.frame_seed,
         pixel_size_um: f64::from(pix_um),
         particle_area_um2: grain.agx_particle_area_um2,
         particle_scale: grain.agx_particle_scale,
@@ -531,6 +590,18 @@ pub(crate) fn develop_with_pixel_size(
     let grain = &params.film_render.grain;
     if grain.active {
         let t = Instant::now();
+        if grain.grain_version == 2 {
+            grain::apply_grain_v2(
+                &mut density_cmy,
+                &norm_curves_f64,
+                &film.data.density_curves_layers,
+                &layered_grain_params(params, film, pix_um),
+                grain.sublayers_active,
+                grain.n_sub_layers,
+            );
+            print_stage_timing(stage_timings, "filming_develop.grain", t);
+            return density_cmy;
+        }
         let layered = if grain.sublayers_active {
             grain::apply_grain_to_density_layers(
                 &density_cmy,
@@ -554,6 +625,7 @@ pub(crate) fn develop_with_pixel_size(
                 grain.blur,
                 grain.n_sub_layers,
                 grain.monochrome,
+                grain.frame_seed,
                 backend,
             )
         });
@@ -649,6 +721,42 @@ pub(crate) fn select_illuminant(name: &str) -> &'static [f32] {
 mod tests {
     use super::*;
     use spektrafilm_math::precision::from_f64;
+
+    #[test]
+    fn grain_version_is_explicit_and_preserves_unversioned_profiles() {
+        use spektrafilm_gpu::cpu_backend::CpuBackend;
+        let recipe = |version: &str| {
+            let json = format!(r#"{{"film_render":{{"grain":{{{version}}}}}}}"#);
+            serde_json::from_str::<RuntimeParams>(&json)
+        };
+        for invalid in ["0", "3", "null", "-1", "true", "2.5"] {
+            assert!(recipe(&format!(r#""grain_version":{invalid}"#)).is_err());
+        }
+        let inherited = recipe("").unwrap();
+        let explicit = recipe(r#""grain_version":1"#).unwrap();
+        let new = recipe(r#""grain_version":2"#).unwrap();
+        assert_eq!(inherited.film_render.grain.grain_version, 1);
+        assert_eq!(
+            serde_json::to_value(&new).unwrap()["film_render"]["grain"]["grain_version"],
+            2
+        );
+
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../data");
+        let raw = ImageBuf::from_data(43, 21, vec![from_f64(-0.2); 43 * 21 * 3]);
+        for stock in ["kodak_portra_400", "fujifilm_velvia_100", "kodak_doublex"] {
+            let profile = crate::profile::load_profile_by_name(&dir, stock).unwrap();
+            let mut film = crate::profile::resolve_for_render(profile, None);
+            let run = |film: &Profile, p: &RuntimeParams| {
+                develop_with_pixel_size(&raw, film, p, &CpuBackend, 3.0).data
+            };
+            assert_eq!(run(&film, &inherited), run(&film, &explicit));
+            assert_ne!(run(&film, &inherited), run(&film, &new));
+            film.data.density_curves_layers.clear();
+            let mut aggregate = new.clone();
+            aggregate.film_render.grain.sublayers_active = false;
+            assert_eq!(run(&film, &new), run(&film, &aggregate));
+        }
+    }
 
     #[test]
     fn develop_uses_profiled_grain_layers_with_aggregate_fallback() {

@@ -20,6 +20,12 @@ use spektrafilm_math::colorspace::RgbSpace;
 
 use crate::params::OutputGamutCompressParams;
 
+#[cfg(not(feature = "precision-f64"))]
+mod metal;
+mod scan_lut;
+pub(crate) use scan_lut::ScanLut;
+pub use scan_lut::cam16_scan_bytes;
+
 // OkLab (Ottosson) matrices, exactly as colour-science stores them.
 const M1_XYZ_TO_LMS: [[f64; 3]; 3] = [
     [0.8189330101, 0.3618667424, -0.1288597137],
@@ -353,6 +359,62 @@ impl OutputGamutCompress {
         })
     }
 
+    /// The scan strip keeps CAM16-UCS in polar form through both knees.
+    /// Hue is invariant. Reuse its direction and eccentricity instead of
+    /// reconstructing Cartesian opponents, taking atan2 and projecting again.
+    /// The signed/undefined chroma cases retain the reference conversion.
+    pub(crate) fn compress_scan(&self, rgb: [f64; 3]) -> [f64; 3] {
+        if self.kind != Kind::Perceptual(Space::Cam16ucs) {
+            return self.compress(rgb);
+        }
+        let white = self.cam16_white;
+        let xyz = mat_vec(&self.target.to_xyz(), rgb);
+        let cone = mat_vec(&CAM16_M16, xyz.map(|x| x * 100.));
+        let [r, g, b] = cam16_padc_forward(std::array::from_fn(|i| cone[i] * white.adaptation[i]));
+        let u = r - 12. * g / 11. + b / 11.;
+        let v = (r + g - 2. * b) / 9.;
+        let radius = (u * u + v * v).sqrt();
+        let ach = (2. * r + g + b / 20. - 0.305) * CAM16_N_BB;
+        let denom = r + g + 21. * b / 20.;
+        if radius <= 1e-12 || ach <= 0. || denom <= 0. {
+            return self.compress(rgb);
+        }
+        let (cos, sin) = (u / radius, v / radius);
+        let eccentricity = 0.25 * (2.0_f64.cos() * cos - 2.0_f64.sin() * sin + 3.8);
+        let factor = (50000. / 13.) * CAM16_N_C * CAM16_N_CB * eccentricity;
+        let j = 100. * (ach / white.response).powf(CAM16_C * CAM16_Z);
+        let mut l = (1. + 100. * UCS_C1) * j / (1. + UCS_C1 * j);
+        let scale = (1.64 - 0.29f64.powf(CAM16_N)).powf(0.73) * CAM16_F_L.powf(0.25);
+        let m = (factor * radius / denom).powf(0.9) * (j / 100.).sqrt() * scale;
+        let c = (UCS_C2 * m).ln_1p() / UCS_C2;
+        if let Some((t, lim, p)) = self.lightness {
+            l = reinhard_knee(l / self.l_white, t, lim, p) * self.l_white;
+        }
+        let bound = c_max_lookup(&self.cmax, l, v.atan2(u), self.l_min, self.l_max).max(1e-9);
+        let (t, lim, p) = self.knee;
+        let c_new = reinhard_knee(c / bound, t, lim, p) * bound;
+        let next = l / ((1. + 100. * UCS_C1) - UCS_C1 * l);
+        if next <= f64::EPSILON || c_new <= 0. {
+            return self.compress(rgb);
+        }
+        let intensity = (UCS_C2 * c_new).exp_m1() / UCS_C2;
+        let chroma = (intensity / (scale * (next / 100.).sqrt())).powf(1. / 0.9);
+        let response = if l == (1. + 100. * UCS_C1) * j / (1. + UCS_C1 * j) {
+            ach
+        } else {
+            white.response * (next / 100.).powf(1. / (CAM16_C * CAM16_Z))
+        };
+        let p2 = response / CAM16_N_BB + 0.305;
+        // Factor sin/cos out of the two inverse opponent branches.
+        let p3 = 21. / 20.;
+        let length = p2 * (2. + p3) * (460. / 1403.)
+            / (factor / chroma
+                + (2. + p3) * (220. / 1403.) * cos
+                + (p3 * 6300. - 27.) / 1403. * sin);
+        let xyz = cam16_finish(p2, length * cos, length * sin, white);
+        mat_vec(&self.target.from_xyz(), xyz)
+    }
+
     /// Compress a single linear output-RGB pixel. Identity when inactive.
     #[inline]
     pub fn compress(&self, rgb: [f64; 3]) -> [f64; 3] {
@@ -665,6 +727,11 @@ fn cam16ucs_to_xyz(jab: [f64; 3], white: Cam16White) -> [f64; 3] {
         a = 0.0;
         b = 0.0;
     }
+    cam16_finish(p2, a, b, white)
+}
+
+#[inline]
+fn cam16_finish(p2: f64, a: f64, b: f64, white: Cam16White) -> [f64; 3] {
     let ra = (460.0 * p2 + 451.0 * a + 288.0 * b) / 1403.0;
     let ga = (460.0 * p2 - 891.0 * a - 261.0 * b) / 1403.0;
     let ba = (460.0 * p2 - 220.0 * a - 6300.0 * b) / 1403.0;
@@ -768,6 +835,26 @@ mod tests {
     // rows for both spaces, and the CAM16-UCS conversion matching colour to
     // ~3e-15 (forward) with a ~4e-15 roundtrip. The reference rows below pin
     // that in CI without depending on the generated dumps.
+
+    #[test]
+    fn polar_scan_matches_reference_on_and_beyond_cube() {
+        let comp = build_for("cam16ucs");
+        for r in -4..=18 {
+            for g in -4..=18 {
+                for b in -4..=18 {
+                    let v = [r, g, b].map(|c| f64::from(c) / 9.);
+                    let fast = comp.compress_scan(v);
+                    let expected = comp.compress(v);
+                    for i in 0..3 {
+                        assert!(
+                            (fast[i] - expected[i]).abs() < 1e-7,
+                            "{v:?} {fast:?} {expected:?}"
+                        );
+                    }
+                }
+            }
+        }
+    }
 
     fn check_reference(algo: &str, cases: &[([f64; 3], [f64; 3])]) {
         let comp = build_for(algo);

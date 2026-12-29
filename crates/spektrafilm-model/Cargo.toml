@@ -12,10 +12,15 @@ precision-f64 = [
 
 [dependencies]
 spektrafilm-math.workspace = true
-spektrafilm-gpu.workspace = true
 rayon.workspace = true
 rand.workspace = true
 rand_distr.workspace = true
 rand_mt = "5"
 thiserror.workspace = true
 tracing.workspace = true
+
+[target.'cfg(not(target_os = "ios"))'.dependencies]
+spektrafilm-gpu.workspace = true
+
+[target.'cfg(target_os = "ios")'.dependencies]
+spektrafilm-gpu = { path = "../spektrafilm-gpu", default-features = false }

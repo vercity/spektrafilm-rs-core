@@ -12,7 +12,7 @@ use serde::Deserialize;
 /// Nested map: print_stock → illuminant → film_stock → [c, m, y].
 type FilterDb = HashMap<String, HashMap<String, HashMap<String, [f64; 3]>>>;
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct NeutralFilters {
     db: FilterDb,
 }
@@ -21,13 +21,32 @@ impl NeutralFilters {
     /// Load the JSON database from `<data_dir>/filters/neutral_print_filters.json`.
     /// Returns an empty database if the file is missing — matches Python's behavior.
     pub fn load(data_dir: &Path) -> Self {
-        let path = data_dir.join("filters").join("neutral_print_filters.json");
-        let db = std::fs::read_to_string(&path)
-            .ok()
-            .and_then(|s| serde_json::from_str::<RawDb>(&s).ok())
-            .map(|raw| raw.0)
-            .unwrap_or_default();
-        Self { db }
+        Self::try_load(data_dir).unwrap_or_default()
+    }
+
+    pub(crate) fn path(data_dir: &Path) -> std::path::PathBuf {
+        data_dir.join("filters").join("neutral_print_filters.json")
+    }
+
+    pub(crate) fn try_load(data_dir: &Path) -> Option<Self> {
+        let contents = std::fs::read_to_string(Self::path(data_dir)).ok()?;
+        let db = serde_json::from_str::<RawDb>(&contents).ok()?.0;
+        Some(Self { db })
+    }
+
+    pub(crate) fn heap_bytes(&self) -> usize {
+        // Conservative charge for table slack, control bytes and string storage.
+        fn table<V>(map: &HashMap<String, V>) -> usize {
+            2 * map.capacity() * (size_of::<(String, V)>() + 1)
+                + 16
+                + map.keys().map(String::capacity).sum::<usize>()
+        }
+        let mut bytes = table(&self.db);
+        for illuminants in self.db.values() {
+            bytes += table(illuminants);
+            bytes += illuminants.values().map(table).sum::<usize>();
+        }
+        bytes
     }
 
     /// Look up filter CC values for a (print_stock, illuminant, film_stock) combination.

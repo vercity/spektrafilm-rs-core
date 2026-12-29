@@ -52,13 +52,19 @@ fn dgemm_no_transpose(a: &[f64], b: &[f64], c: &mut [f64], m: usize, n: usize, k
     }
 }
 
+pub(crate) fn spectra_path(data_dir: &Path, arctic: bool) -> std::path::PathBuf {
+    let root = data_dir.join("luts").join("spectral_upsampling");
+    if arctic {
+        root.join("arctic2026alpha02").join("reflectance_xy_tc.npy")
+    } else {
+        root.join("irradiance_xy_tc.npy")
+    }
+}
+
 /// Load the spectra LUT from the .npy file.
 /// Shape: (size, size, 81) — maps tc coordinates → 81-wavelength spectra.
 pub fn load_spectra_lut(data_dir: &Path) -> Result<SpectraLut, String> {
-    let path = data_dir
-        .join("luts")
-        .join("spectral_upsampling")
-        .join("irradiance_xy_tc.npy");
+    let path = spectra_path(data_dir, false);
 
     let file = std::fs::File::open(&path)
         .map_err(|e| format!("opening spectra LUT {}: {e}", path.display()))?;
@@ -93,11 +99,7 @@ pub fn load_spectra_lut(data_dir: &Path) -> Result<SpectraLut, String> {
 /// by the film reference illuminant before integrating against film
 /// sensitivity.
 pub fn load_arctic2026alpha02_lut(data_dir: &Path) -> Result<SpectraLut, String> {
-    let path = data_dir
-        .join("luts")
-        .join("spectral_upsampling")
-        .join("arctic2026alpha02")
-        .join("reflectance_xy_tc.npy");
+    let path = spectra_path(data_dir, true);
 
     let file = std::fs::File::open(&path)
         .map_err(|e| format!("opening arctic2026alpha02 LUT {}: {e}", path.display()))?;

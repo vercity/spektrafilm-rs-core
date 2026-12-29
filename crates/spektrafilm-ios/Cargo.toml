@@ -1,0 +1,23 @@
+[package]
+name = "spektrafilm-ios"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[lib]
+crate-type = ["staticlib"]
+
+[dependencies]
+anyhow.workspace = true
+half = "2.7"
+rayon.workspace = true
+serde_json.workspace = true
+spektrafilm-core.workspace = true
+spektrafilm-gpu = { path = "../spektrafilm-gpu", default-features = false }
+spektrafilm-io.workspace = true
+spektrafilm-math.workspace = true
+
+[features]
+# Host-only matrix runner. Never part of the application build.
+stage2a-audit = []

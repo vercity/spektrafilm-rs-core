@@ -150,6 +150,53 @@ pub fn scan(
     color_ref: &crate::color_reference::ColorReference,
     gamut: &crate::gamut_compression::OutputGamutCompress,
 ) -> ImageBuf {
+    scan_with_session(
+        density_cmy,
+        profile,
+        params,
+        backend,
+        color_ref,
+        gamut,
+        &Default::default(),
+    )
+}
+
+pub(crate) fn scan_with_session(
+    density_cmy: &ImageBuf,
+    profile: &Profile,
+    params: &RuntimeParams,
+    backend: &dyn ComputeBackend,
+    color_ref: &crate::color_reference::ColorReference,
+    gamut: &crate::gamut_compression::OutputGamutCompress,
+    session: &crate::calibration::LutSession,
+) -> ImageBuf {
+    scan_band(
+        density_cmy,
+        profile,
+        params,
+        backend,
+        color_ref,
+        gamut,
+        session,
+        None,
+        None,
+        None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn scan_band(
+    density_cmy: &ImageBuf,
+    profile: &Profile,
+    params: &RuntimeParams,
+    backend: &dyn ComputeBackend,
+    color_ref: &crate::color_reference::ColorReference,
+    gamut: &crate::gamut_compression::OutputGamutCompress,
+    session: &crate::calibration::LutSession,
+    band_glare: Option<&[Scalar]>,
+    gpu: Option<&dyn spektrafilm_math::preview::Compute>,
+    table: Option<&crate::gamut_compression::ScanLut>,
+) -> ImageBuf {
     // Python parity — channel_density / base_density are f64 in the JSON profile.
     let channel_density: Vec<[f64; 3]> = profile
         .data
@@ -215,7 +262,58 @@ pub fn scan(
     let base_xyz_to_rgb = output_colorspace_from_xyz_f64(&params.io.output_color_space);
 
     // Both scan paths apply white/black correction to XYZ before adaptation.
-    let mut rgb = if params.settings.use_scanner_lut {
+    let mut rgb = if params.settings.use_scanner_lut
+        && params.settings.lut_resolution == 33
+        && !backend.is_gpu()
+    {
+        let logs = |image: &ImageBuf| {
+            spektrafilm_gpu::cpu_backend::scan_log_xyz_cpu(
+                image,
+                &channel_density,
+                &base_density,
+                &illuminant,
+                normalization,
+            )
+        };
+        let map = |v| rgb_from_log_xyz(v, &adapt, &base_xyz_to_rgb, color_ref);
+        super::spectral_lut::apply(
+            gpu,
+            session,
+            params,
+            density_cmy,
+            profile,
+            None,
+            scanner_lut_bounds(profile, params),
+            &[
+                channel_density.as_flattened(),
+                &base_density,
+                &illuminant,
+                &[normalization],
+            ],
+            logs,
+            map,
+            |pixels| {
+                if !color_ref.has_remap() {
+                    return backend.scan_spectral(
+                        pixels,
+                        &channel_density,
+                        &base_density,
+                        &illuminant,
+                        normalization,
+                        &adapt,
+                        &base_xyz_to_rgb,
+                    );
+                }
+                let xyz = logs(pixels);
+                let mut out = ImageBuf::new(pixels.width, pixels.height);
+                out.data
+                    .par_chunks_exact_mut(3)
+                    .zip(xyz.par_chunks_exact(3))
+                    .for_each(|(dst, v)| dst.copy_from_slice(&map([v[0], v[1], v[2]])));
+                out
+            },
+        )
+    } else if params.settings.use_scanner_lut {
         let (data_min, data_max) = scanner_lut_bounds(profile, params);
         scan_spectral_via_lut(
             density_cmy,
@@ -314,28 +412,59 @@ pub fn scan(
                     + base_xyz_to_rgb[2][2] * xyz_adapt[2],
             ),
         ];
-        let glare_amount = spektrafilm_model::glare::compute_random_glare_amount(
-            rgb.width,
-            rgb.height,
-            glare.percent,
-            glare.roughness,
-            glare.blur,
-            42, // fixed seed for reproducible parity tests; Python uses np.random which differs
-        );
-        spektrafilm_model::glare::add_glare_with_amount(&mut rgb, &glare_amount, glare_rgb_offset);
+        let owned;
+        let glare_amount = if let Some(amount) = band_glare {
+            amount
+        } else {
+            owned = spektrafilm_model::glare::compute_random_glare_amount(
+                rgb.width,
+                rgb.height,
+                glare.percent,
+                glare.roughness,
+                glare.blur,
+                42,
+            );
+            &owned
+        };
+        spektrafilm_model::glare::add_glare_with_amount(&mut rgb, glare_amount, glare_rgb_offset);
     }
 
     // Output gamut compression — mirrors Python's `compress_rgb` after
     // XYZ→RGB and glare, before blur/unsharp. No-op when inactive.
     if gamut.is_active() {
+        #[cfg(not(feature = "precision-f64"))]
+        if let Some(gpu) = gpu.filter(|_| band_glare.is_some()) {
+            if !gamut.try_metal(&mut rgb, gpu) {
+                gpu.reject();
+            }
+            return rgb;
+        }
+        #[cfg(not(feature = "precision-f64"))]
+        if let Some(table) = table.filter(|_| band_glare.is_some() && gpu.is_none()) {
+            rgb.data.par_chunks_exact_mut(3).for_each(|px| {
+                let out = table.sample(gamut, [px[0], px[1], px[2]]);
+                px.copy_from_slice(&out);
+            });
+            return rgb;
+        }
+        #[cfg(feature = "precision-f64")]
+        let _ = table;
         rgb.data.par_chunks_exact_mut(3).for_each(|px| {
-            let out = gamut.compress([px[0] as f64, px[1] as f64, px[2] as f64]);
+            let v = [px[0] as f64, px[1] as f64, px[2] as f64];
+            let out = if band_glare.is_some() {
+                gamut.compress_scan(v)
+            } else {
+                gamut.compress(v)
+            };
             px[0] = from_f64(out[0]);
             px[1] = from_f64(out[1]);
             px[2] = from_f64(out[2]);
         });
     }
 
+    if band_glare.is_some() {
+        return rgb;
+    }
     // Lens blur
     if params.scanner.lens_blur > 0.0 {
         rgb = spektrafilm_model::diffusion::apply_gaussian_blur(

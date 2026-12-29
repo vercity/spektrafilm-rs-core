@@ -11,6 +11,14 @@ use spektrafilm_math::numpy_rng::{GaussRng, rk_binomial, rk_double, rk_poisson};
 use spektrafilm_math::precision::{Scalar, ZERO, from_f64, to_f64};
 use std::time::Instant;
 
+#[cfg(not(feature = "precision-f64"))]
+mod metal;
+#[cfg(not(feature = "precision-f64"))]
+pub use metal::{plan_metal_grain, try_metal_grain};
+
+mod v2;
+pub use v2::{apply_grain_v2, apply_grain_v2_at, grain_v2_halo};
+
 fn stage_timings_enabled() -> bool {
     std::env::var_os("SPEKTRAFILM_STAGE_TIMINGS").is_some()
 }
@@ -123,8 +131,14 @@ fn fast_binomial(rng: &mut GaussRng, n: u64, p: f64) -> u64 {
     rk_binomial(&mut rng.rng, n, p)
 }
 
+// Space adjacent frame counters apart while preserving all legacy streams at frame zero.
+fn stream_seed(frame: u32, stream: u32) -> u32 {
+    frame.wrapping_mul(0x9e37_79b9).wrapping_add(stream)
+}
+
 /// Film-grain settings used by the three-emulsion model.
 pub struct LayeredGrainParams {
+    pub frame_seed: u32,
     pub pixel_size_um: f64,
     pub particle_area_um2: f64,
     pub particle_scale: [f64; 3],
@@ -138,6 +152,14 @@ pub struct LayeredGrainParams {
     pub positive_film: bool,
     pub monochrome: bool,
     pub use_fast_stats: bool,
+}
+
+pub fn supports_layered_grain(
+    density_curves: &[[f64; 3]],
+    density_curves_layers: &[Vec<Vec<f64>>],
+    params: &LayeredGrainParams,
+) -> bool {
+    prepare_layer_curves(density_curves, density_curves_layers, params).is_some()
 }
 
 fn prepare_layer_curves(
@@ -289,7 +311,7 @@ pub fn apply_grain_to_density_layers(
                     layer.probability(curves.evaluate(direction * to_f64(px[ch]), sl) + layer_floor)
                 })
                 .collect();
-            let seed = (ch + sl * 10) as u32;
+            let seed = stream_seed(params.frame_seed, (ch + sl * 10) as u32);
             let mut grain = layer.sample(&probabilities, seed, params.use_fast_stats);
             drop(probabilities);
 
@@ -378,12 +400,18 @@ impl LayerCurves {
     }
 
     fn evaluate(&self, density: f64, layer: usize) -> f64 {
+        self.evaluate_layers(density, [layer])[0]
+    }
+
+    // All emulsion layers share one density axis. Keep the precise search
+    // order and interpolation expression even for the single-layer caller.
+    fn evaluate_layers<const N: usize>(&self, density: f64, selected: [usize; N]) -> [f64; N] {
         let last = self.axis.len() - 1;
         if density <= self.axis[0] || density.is_nan() {
-            return self.values[0][layer];
+            return selected.map(|layer| self.values[0][layer]);
         }
         if density >= self.axis[last] {
-            return self.values[last][layer];
+            return selected.map(|layer| self.values[last][layer]);
         }
 
         // Match Python's right-biased binary search, including the search
@@ -400,7 +428,9 @@ impl LayerCurves {
         }
         let lo = left - 1;
         let t = (density - self.axis[lo]) * self.inverse_delta[lo];
-        self.values[lo][layer] + t * (self.values[left][layer] - self.values[lo][layer])
+        selected.map(|layer| {
+            self.values[lo][layer] + t * (self.values[left][layer] - self.values[lo][layer])
+        })
     }
 }
 
@@ -416,7 +446,7 @@ fn add_micro_structure(
     };
     // Python's Numba sampler owns an independent RNG. Use separate stable
     // seeds for each dye channel so CPU renders are reproducible.
-    let mut rng = GaussRng::new(30 + ch as u32);
+    let mut rng = GaussRng::new(stream_seed(params.frame_seed, 30 + ch as u32));
     let mut clumping: Vec<_> = (0..channel.len())
         .map(|_| from_f64((mu + sigma * rng.gauss()).exp()))
         .collect();
@@ -443,6 +473,7 @@ pub fn apply_grain_to_density(
     grain_blur: f32,
     n_sub_layers: u32,
     monochrome: bool,
+    frame_seed: u32,
     backend: &dyn ComputeBackend,
 ) -> ImageBuf {
     let stage_timings = stage_timings_enabled();
@@ -478,8 +509,8 @@ pub fn apply_grain_to_density(
                 // Monochrome (B&W): one shared noise field — every lane draws
                 // from channel 0's RNG stream (upstream n_channels==1 has a
                 // single emulsion, seed ch=0).
-                let seed_ch = if monochrome { 0 } else { ch as u64 };
-                let seed = seed_ch + (sl as u64) * 10;
+                let seed_ch = if monochrome { 0 } else { ch as u32 };
+                let seed = stream_seed(frame_seed, seed_ch.wrapping_add(sl.wrapping_mul(10)));
                 let g = layer_particle_model(
                     &density_ch,
                     w,
@@ -487,7 +518,7 @@ pub fn apply_grain_to_density(
                     density_max[ch],
                     n_particles,
                     grain_uniformity[ch],
-                    seed,
+                    u64::from(seed),
                     0.0,
                 );
                 print_stage_timing(stage_timings, "grain.layer_particle_model", t);
@@ -540,6 +571,70 @@ mod tests {
         .to_vec()
     }
 
+    #[cfg(not(feature = "precision-f64"))]
+    #[test]
+    fn preview_grain_falls_back_with_the_original_pixels_and_seed() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        struct Probe(AtomicUsize);
+        impl spektrafilm_math::preview::Compute for Probe {
+            fn run(
+                &self,
+                name: &'static str,
+                _: &'static str,
+                count: usize,
+                inputs: &[&[f32]],
+                out: &mut [f32],
+            ) -> bool {
+                assert_eq!(name, "gilt_grain");
+                assert_eq!(count, 7 * 5 * 3);
+                let meta = inputs[1];
+                assert_eq!(meta[3].to_bits(), 0xffff_1234);
+                assert_eq!(meta[4].to_bits(), CURVE.len() as u32);
+                assert_eq!(inputs[2].len(), CURVE.len() * 3 * 4);
+                out.fill(1.0);
+                match self.0.fetch_add(1, Ordering::Relaxed) {
+                    0 => false,
+                    1 => {
+                        out[count - 1] = f32::NAN;
+                        true
+                    }
+                    _ => panic!("unsupported layer blur dispatched to Metal"),
+                }
+            }
+        }
+        let mut params = LayeredGrainParams {
+            frame_seed: 0xffff_1234,
+            pixel_size_um: 35000.0 / 2048.0,
+            particle_area_um2: 0.2 * 0.36 * 0.36,
+            particle_scale: [1.6, 1.6, 3.2],
+            particle_scale_layers: [2.0, 1.0, 0.5],
+            density_min: [0.03; 3],
+            uniformity: [0.97, 0.99, 0.97],
+            blur_px: 0.65,
+            blur_dye_clouds_um: 1.0,
+            micro_structure: [0.2, 30.0],
+            positive_film: false,
+            monochrome: false,
+            use_fast_stats: false,
+        };
+        let source = ImageBuf::from_data(7, 5, vec![0.37; 7 * 5 * 3]);
+        let layers = emulsion_layers();
+        let mut image = source.clone();
+        let probe = Probe(AtomicUsize::new(0));
+        for blur in [1.0, 1.0, 20.0] {
+            params.blur_dye_clouds_um = blur;
+            assert!(!try_metal_grain(
+                &mut image, &CURVE, &layers, &params, true, 1, &probe
+            ));
+            assert_eq!(image.data, source.data);
+        }
+        assert_eq!(probe.0.load(Ordering::Relaxed), 2);
+        apply_grain_v2(&mut image, &CURVE, &layers, &params, true, 1);
+        let mut reference = source;
+        apply_grain_v2(&mut reference, &CURVE, &layers, &params, true, 1);
+        assert_eq!(image.data, reference.data);
+    }
+
     #[test]
     fn grain_density_mapping_matches_negative_and_positive_curves() {
         let layers = emulsion_layers();
@@ -563,10 +658,41 @@ mod tests {
     }
 
     #[test]
+    fn aggregate_frame_grain_replays_monochrome_without_channel_noise() {
+        let density = ImageBuf::from_data(20, 20, vec![from_f64(1.0); 20 * 20 * 3]);
+        let render = |frame_seed| {
+            apply_grain_to_density(
+                &density,
+                2.0,
+                0.2,
+                [1.0; 3],
+                [0.0; 3],
+                [2.0; 3],
+                [0.95; 3],
+                0.0,
+                2,
+                true,
+                frame_seed,
+                &spektrafilm_gpu::cpu_backend::CpuBackend,
+            )
+        };
+        let seeded = render(1);
+        assert_eq!(seeded.data, render(1).data);
+        assert_ne!(seeded.data, render(2).data);
+        assert_ne!(seeded.data, render(0).data);
+        assert!(
+            seeded
+                .pixels()
+                .all(|rgb| rgb[0] == rgb[1] && rgb[1] == rgb[2])
+        );
+    }
+
+    #[test]
     fn grain_layer_controls_preserve_tone_and_change_texture() {
         let density = ImageBuf::from_data(80, 60, vec![from_f64(1.25); 80 * 60 * 3]);
         let layers = emulsion_layers();
         let mut params = LayeredGrainParams {
+            frame_seed: 0,
             pixel_size_um: 0.5,
             particle_area_um2: 0.2,
             particle_scale: [1.6, 1.6, 3.2],
@@ -599,6 +725,11 @@ mod tests {
         let (mean, rms) = stats(&baseline);
         assert!((mean - 1.25).abs() < 0.03);
         assert_eq!(baseline.data, render(&params).data);
+        params.frame_seed = u32::MAX;
+        let seeded = render(&params);
+        assert_eq!(seeded.data, render(&params).data);
+        assert_ne!(baseline.data, seeded.data);
+        params.frame_seed = 0;
         // Python 0.3.4 apply_grain_to_density_layers on this constant patch.
         let expected = [
             [1.8526582069440007, -0.03, -0.03],

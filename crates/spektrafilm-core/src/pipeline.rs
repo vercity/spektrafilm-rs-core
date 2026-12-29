@@ -7,6 +7,7 @@
 ///   4. Pass all calibration data to the pipeline stages
 use std::borrow::Cow;
 use std::path::Path;
+use std::sync::Arc;
 use std::time::Instant;
 
 use spektrafilm_gpu::ComputeBackend;
@@ -15,6 +16,7 @@ use spektrafilm_math::spectral::TcLut;
 
 mod lut;
 mod runtime_taps;
+mod strips;
 pub use lut::{FilmCmy, FilmLogExposure, LutPipeline, LutSampleError, PrintLogExposure};
 pub use runtime_taps::{RenderTap, TapError, TappedImage};
 
@@ -82,7 +84,8 @@ pub struct Pipeline {
     pub film: Profile,
     pub print: Profile,
     pub params: RuntimeParams,
-    tc_lut: Option<TcLut>,
+    tc_lut: Option<Arc<TcLut>>,
+    lut_session: Arc<crate::calibration::LutSession>,
     /// Mallett2019 reflectance-basis core matrix (linear-sRGB → raw), when that
     /// upsampler is selected instead of the hanatos2025 tc LUT. Mutually
     /// exclusive with `tc_lut`.
@@ -103,9 +106,15 @@ pub struct Pipeline {
 }
 
 impl Pipeline {
+    /// CPU 33³ [print interpolated, print exact fallback, scan interpolated,
+    /// scan exact fallback] pixels since construction, including cloned passes.
+    pub fn spectral_lut_usage(&self) -> [u64; 4] {
+        self.lut_session.usage()
+    }
+
     /// Accessor for the pre-computed TC LUT (used by parity tests).
     pub fn tc_lut(&self) -> Option<&TcLut> {
-        self.tc_lut.as_ref()
+        self.tc_lut.as_deref()
     }
     /// Accessor for the print exposure factor (parity tests).
     pub fn print_exposure_factor(&self) -> f64 {
@@ -141,7 +150,15 @@ impl Pipeline {
         // B&W profiles must be resolved on every construction path —
         // an unresolved family would read development-time columns as
         // R/G/B channels.
-        let film = crate::profile::resolve_for_render(film, params.film_render.development_time);
+        let column = film.data.development_column(
+            params.film_render.development_time,
+            params.film_render.development_stops,
+        );
+        // This legacy non-fallible constructor uses the reference condition for unmatched input.
+        let film = match column {
+            Ok(idx) => crate::profile::resolve_development_column(film, idx),
+            Err(_) => crate::profile::resolve_for_render(film, None),
+        };
         let print = crate::profile::resolve_for_render(print, params.print_render.development_time);
         let print_illuminant = enlarger::enlarger_filtered_illuminant_f64(
             &params.enlarger.illuminant,
@@ -159,6 +176,7 @@ impl Pipeline {
             print,
             params,
             tc_lut: None,
+            lut_session: Arc::default(),
             mallett_core: None,
             front_illuminant,
             print_exposure_factor: 1.0,
@@ -172,13 +190,27 @@ impl Pipeline {
     pub fn new_with_spectral(
         film: Profile,
         print: Profile,
+        params: RuntimeParams,
+        data_dir: &Path,
+    ) -> Result<Self, String> {
+        Self::calibrate(film, print, params, data_dir, &Default::default())
+    }
+
+    pub(crate) fn calibrate(
+        film: Profile,
+        print: Profile,
         mut params: RuntimeParams,
         data_dir: &Path,
+        calibration: &crate::calibration::CalibrationRequest<'_>,
     ) -> Result<Self, String> {
         // B&W profiles: collapse the development-time family to the selected
         // time and broadcast the single channel onto the 3-channel engine
         // layout. Must happen before anything reads the profile data.
-        let film = crate::profile::resolve_for_render(film, params.film_render.development_time);
+        let column = film.data.development_column(
+            params.film_render.development_time,
+            params.film_render.development_stops,
+        )?;
+        let film = crate::profile::resolve_development_column(film, column);
         let print = crate::profile::resolve_for_render(print, params.print_render.development_time);
 
         apply_film_specific_params(&film, &mut params);
@@ -190,7 +222,7 @@ impl Pipeline {
         // f32 here costs ~4e-8 precision through the `10^(-cc/100)` step.
         let mut neutral_cmy_f64: Option<[f64; 3]> = None;
         if params.settings.neutral_print_filters_from_database {
-            let db = crate::neutral_filters::NeutralFilters::load(data_dir);
+            let db = calibration.neutral_filters(data_dir);
             let print_stock = print.info.stock.as_deref().unwrap_or("");
             let film_stock = film.info.stock.as_deref().unwrap_or("");
             if let Some([c, m, y]) = db.lookup(print_stock, &params.enlarger.illuminant, film_stock)
@@ -222,7 +254,6 @@ impl Pipeline {
             })
             .collect();
 
-        let ref_illuminant = select_illuminant(&film.info.reference_illuminant);
         let ref_illuminant_f64 = select_illuminant_f64(&film.info.reference_illuminant);
         spectral_service::apply_camera_bandpass(
             &mut sensitivity,
@@ -235,86 +266,75 @@ impl Pipeline {
         // RGB → film raw upsampler. Default `hanatos2025` builds the spectral tc
         // LUT; `mallett2019` builds a 3×3 reflectance-basis matrix instead (no
         // LUT). Dispatch mirrors Python `_rgb_to_film_raw`.
-        let (tc_lut, mallett_core): (Option<TcLut>, Option<[[f64; 3]; 3]>) =
-            match params.settings.rgb_to_raw_method.as_str() {
-                "hanatos2025" => {
-                    let spectra_lut = spectral_service::load_spectra_lut(data_dir)?;
-                    let window_params = &film.data.hanatos2025_adaptation_window_params;
-                    let blur_sigma = f64::from(params.settings.spectral_gaussian_blur);
-                    let mut tc_lut = if params.settings.apply_hanatos2025_adaptation_window
-                        && window_params.len() >= 4
-                    {
-                        spectral_service::windowed_tc_lut(
-                            &spectra_lut,
-                            &sensitivity,
-                            window_params,
-                            ref_illuminant_f64,
-                            blur_sigma,
-                        )
-                    } else if blur_sigma > 0.0 {
-                        let mut blurred = sensitivity.clone();
-                        spectral_service::blur_spectral_sensitivity(&mut blurred, blur_sigma);
-                        spectral_service::compute_tc_lut(&spectra_lut, &blurred)
-                    } else {
-                        spectral_service::compute_tc_lut(&spectra_lut, &sensitivity)
-                    };
-                    let white_xy = spektrafilm_math::spectral::illuminant_to_xy(ref_illuminant);
-                    if params.settings.apply_hanatos2025_adaptation_surface {
-                        spectral_service::apply_exposure_surface(
-                            &mut tc_lut,
-                            &film.data.hanatos2025_adaptation_surface_params,
-                            white_xy,
-                        )?;
-                    }
-
-                    // Bake input gamut compression into the LUT so the per-pixel
-                    // path stays compression-agnostic. The radial mode uses the
-                    // film reference illuminant as its achromatic axis.
-                    let input_gamut = crate::input_gamut::InputGamutCompress::build(
-                        params.io.input_gamut_compress.effective_algorithm(),
-                        params.io.input_gamut_compress.knee,
-                    )?;
-                    let tc_lut = if input_gamut.is_active() {
-                        let (rx, ry) = white_xy;
-                        input_gamut.remap(&tc_lut, [rx, ry])
-                    } else {
-                        tc_lut
-                    };
-                    (Some(tc_lut), None)
-                }
-                "arctic2026alpha02" => {
+        let (tc_lut, mallett_core) = match params.settings.rgb_to_raw_method.as_str() {
+            "hanatos2025" | "arctic2026alpha02" => {
+                let arctic = params.settings.rgb_to_raw_method == "arctic2026alpha02";
+                if arctic {
                     front_illuminant = "D65".into();
-                    let reflectance_lut = spectral_service::load_arctic2026alpha02_lut(data_dir)?;
-                    let tc_lut = spectral_service::compute_reflectance_tc_lut(
-                        &reflectance_lut,
-                        &sensitivity,
-                        ref_illuminant_f64,
-                    );
-                    let input_gamut = crate::input_gamut::InputGamutCompress::build(
-                        params.io.input_gamut_compress.effective_algorithm(),
-                        params.io.input_gamut_compress.knee,
-                    )?;
-                    let tc_lut = if input_gamut.is_active() {
-                        let (rx, ry) = spektrafilm_math::spectral::illuminant_to_xy(
+                }
+                let tc_lut =
+                    calibration.tc_lut(data_dir, &film, &params, &sensitivity, |spectra| {
+                        let white_xy = spektrafilm_math::spectral::illuminant_to_xy(
                             select_illuminant(&front_illuminant),
                         );
-                        input_gamut.remap(&tc_lut, [rx, ry])
-                    } else {
-                        tc_lut
-                    };
-                    (Some(tc_lut), None)
-                }
-                "mallett2019" => (
-                    None,
-                    Some(crate::mallett::compute_core_matrix(
-                        &sensitivity,
-                        ref_illuminant_f64,
-                    )),
-                ),
-                other => {
-                    return Err(format!("unsupported rgb_to_raw_method: {other:?}"));
-                }
-            };
+                        let tc_lut = if arctic {
+                            spectral_service::compute_reflectance_tc_lut(
+                                spectra,
+                                &sensitivity,
+                                ref_illuminant_f64,
+                            )
+                        } else {
+                            let window = &film.data.hanatos2025_adaptation_window_params;
+                            let blur = f64::from(params.settings.spectral_gaussian_blur);
+                            let mut tc_lut = if params.settings.apply_hanatos2025_adaptation_window
+                                && window.len() >= 4
+                            {
+                                spectral_service::windowed_tc_lut(
+                                    spectra,
+                                    &sensitivity,
+                                    window,
+                                    ref_illuminant_f64,
+                                    blur,
+                                )
+                            } else if blur > 0.0 {
+                                let mut blurred = sensitivity.clone();
+                                spectral_service::blur_spectral_sensitivity(&mut blurred, blur);
+                                spectral_service::compute_tc_lut(spectra, &blurred)
+                            } else {
+                                spectral_service::compute_tc_lut(spectra, &sensitivity)
+                            };
+                            if params.settings.apply_hanatos2025_adaptation_surface {
+                                spectral_service::apply_exposure_surface(
+                                    &mut tc_lut,
+                                    &film.data.hanatos2025_adaptation_surface_params,
+                                    white_xy,
+                                )?;
+                            }
+                            tc_lut
+                        };
+                        let input_gamut = crate::input_gamut::InputGamutCompress::build(
+                            params.io.input_gamut_compress.effective_algorithm(),
+                            params.io.input_gamut_compress.knee,
+                        )?;
+                        Ok(if input_gamut.is_active() {
+                            input_gamut.remap(&tc_lut, [white_xy.0, white_xy.1])
+                        } else {
+                            tc_lut
+                        })
+                    })?;
+                (Some(tc_lut), None)
+            }
+            "mallett2019" => (
+                None,
+                Some(crate::mallett::compute_core_matrix(
+                    &sensitivity,
+                    ref_illuminant_f64,
+                )),
+            ),
+            other => {
+                return Err(format!("unsupported rgb_to_raw_method: {other:?}"));
+            }
+        };
 
         // Python parity: sensitivities are pre-balanced in the profile so midgray ≈ 1.0.
         // The TC LUT is used unnormalized — Python's `rgb_to_raw_hanatos2025` does NOT scale it.
@@ -447,6 +467,7 @@ impl Pipeline {
             print,
             params,
             tc_lut,
+            lut_session: Arc::new(crate::calibration::LutSession::new(calibration, data_dir)),
             mallett_core,
             front_illuminant,
             print_exposure_factor,
@@ -531,6 +552,8 @@ impl Pipeline {
         // The resident path runs direct spectral integration. Staged
         // rendering handles the internal print and scan LUTs.
         backend.is_gpu()
+            // The resident shader does not implement the v2 coordinate stream.
+            && !(self.params.film_render.grain.active && self.params.film_render.grain.grain_version == 2)
             && (self.tc_lut.is_some() || self.mallett_core.is_some())
             && self
                 .output_gamut
@@ -674,7 +697,7 @@ impl Pipeline {
 
         // Front pass: hanatos TC LUT lookup, or the mallett 3×3 matmul
         // (`core · M_cs`, same fold as the CPU `expose` dispatch).
-        let front = if let Some(tc_lut) = self.tc_lut.as_ref() {
+        let front = if let Some(tc_lut) = self.tc_lut.as_deref() {
             let ref_illuminant = select_illuminant(&self.front_illuminant);
             let mut rgb_to_adapted = spektrafilm_math::spectral::build_rgb_to_adapted_xyz(
                 &self.params.io.input_color_space,

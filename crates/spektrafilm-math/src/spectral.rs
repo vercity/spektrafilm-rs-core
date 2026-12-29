@@ -1148,7 +1148,7 @@ pub fn hanatos2025_rgb_to_raw_with_matrix(
             // Python: `lut[tc[0]_idx, tc[1]_idx]` — first axis = tc.0.
             let lut_x = tc.0 * (size - 1) as f64;
             let lut_y = tc.1 * (size - 1) as f64;
-            let interp = lut::bicubic_2d_f64(&tc_lut.data, size, size, channels, lut_x, lut_y);
+            let interp = lut::bicubic_rgb(&tc_lut.data, size, lut_x, lut_y);
             out[0] = crate::precision::from_f64(interp[0] * b);
             out[1] = crate::precision::from_f64(interp[1] * b);
             out[2] = crate::precision::from_f64(interp[2] * b);
@@ -1232,7 +1232,7 @@ pub fn hanatos2025_rgb_to_raw_prepared(
             let lut_x = tc.0 * (size - 1) as f64;
             let lut_y = tc.1 * (size - 1) as f64;
 
-            let interp = lut::bicubic_2d_f64(&tc_lut.data, size, size, channels, lut_x, lut_y);
+            let interp = lut::bicubic_rgb(&tc_lut.data, size, lut_x, lut_y);
 
             out[0] = crate::precision::from_f64(interp[0] * brightness);
             out[1] = crate::precision::from_f64(interp[1] * brightness);
