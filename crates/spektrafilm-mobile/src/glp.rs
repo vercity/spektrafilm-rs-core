@@ -129,8 +129,17 @@ fn leaves(base: &Value, modern: bool) -> Result<HashMap<String, Leaf>> {
     }
     if let Some(mode) = base["tone"].get("shoulderMode") {
         ensure!(
-            modern && matches!(mode.as_str(), Some("legacy" | "paper")),
+            modern && matches!(mode.as_str(), Some("legacy" | "paper" | "densityR7")),
             "invalid GLP shoulderMode"
+        );
+    }
+    if let Some(neutral) = base.get("paperNeutral") {
+        ensure!(modern && neutral.is_boolean(), "invalid GLP paperNeutral");
+    }
+    if let Some(mapping) = base.get("outputMapping") {
+        ensure!(
+            modern && matches!(mapping.as_str(), Some("legacy" | "adaptive70-blue")),
+            "invalid GLP outputMapping"
         );
     }
     if let Some(law) = base["space"].get("grainLaw") {
@@ -331,6 +340,12 @@ pub fn resolve(profile_json: &str, sliders_json: &str) -> Result<Value> {
     if base.get("tintFloor").is_none() {
         base["tintFloor"] = json!(0);
     }
+    if base.get("paperNeutral").is_none() {
+        base["paperNeutral"] = json!(false);
+    }
+    if base.get("outputMapping").is_none() {
+        base["outputMapping"] = json!("legacy");
+    }
     let space = base["space"].as_object_mut().context("missing GLP space")?;
     space.entry("grainLaw").or_insert(json!("midtone"));
     space.entry("grainWeights").or_insert(unit);
@@ -394,6 +409,12 @@ struct Band {
     soft2: f64,
 }
 
+enum ShoulderMode {
+    Legacy,
+    Paper(f64),
+    DensityR7,
+}
+
 struct Grade {
     wb: Rgb,
     matrix: [Rgb; 3],
@@ -402,7 +423,9 @@ struct Grade {
     mix: f64,
     black: f64,
     knee: f64,
-    paper_strength: Option<f64>,
+    shoulder_mode: ShoulderMode,
+    paper_neutral: bool,
+    adaptive_70_blue: bool,
     chroma: f64,
     mono: bool,
     tints: [[f64; 2]; 3],
@@ -417,6 +440,52 @@ fn dot(a: Rgb, b: Rgb) -> f64 {
 fn ease(v: f64) -> f64 {
     let t = v.clamp(0., 1.);
     t * t * (3. - 2. * t)
+}
+
+fn linear_from_lab(l: f64, a: f64, b: f64) -> Rgb {
+    let lms = [
+        l + (0.3963377774 * a + 0.2158037573 * b),
+        l + (-0.1055613458 * a - 0.0638541728 * b),
+        l + (-0.0894841775 * a - 1.2914855480 * b),
+    ]
+    .map(|x| x * x * x);
+    [
+        dot([4.0767416621, -3.3077115913, 0.2309699292], lms),
+        dot([-1.2684380046, 2.6097574011, -0.3413193965], lms),
+        dot([-0.0041960863, -0.7034186147, 1.7076147010], lms),
+    ]
+}
+
+fn adaptive_print(l: f64, a: f64, b: f64, rgb: Rgb, base: Rgb, ratio: f64) -> Rgb {
+    let weight = 0.84 * ease((ratio - 0.76) / 0.64);
+    if weight <= 0. {
+        return base;
+    }
+    let hard = rgb.map(|c| c.clamp(0., 1.));
+    let mut projected = rgb;
+    if rgb[0].min(rgb[1]).min(rgb[2]) < 0. || rgb[0].max(rgb[1]).max(rgb[2]) > 1. {
+        let ld = l - 0.5;
+        let e1 = 0.5 + ld.abs() + 0.05 * a.hypot(b);
+        let l0 = 0.5 + ld / (e1 + (e1 * e1 - 2. * ld.abs()).max(0.).sqrt());
+        let (mut low, mut high) = (0., 1.);
+        for _ in 0..18 {
+            let t = 0.5 * (low + high);
+            let value = linear_from_lab(l0 + t * (l - l0), t * a, t * b);
+            if value[0].min(value[1]).min(value[2]) >= 0.
+                && value[0].max(value[1]).max(value[2]) <= 1.
+            {
+                low = t;
+            } else {
+                high = t;
+            }
+        }
+        projected = linear_from_lab(l0 + low * (l - l0), low * a, low * b);
+    }
+    let mut result: Rgb = std::array::from_fn(|i| 0.70 * projected[i] + 0.30 * hard[i]);
+    let blue = ease((hard[2] - hard[0].max(hard[1]) - 0.1) / 0.4);
+    result[2] += 0.65 * blue * (hard[2] - result[2]).max(0.);
+    result[2] -= 0.01 * blue * ease((result[2] - 0.90) / 0.10);
+    std::array::from_fn(|i| base[i] + weight * (result[i] - base[i]))
 }
 
 impl Grade {
@@ -455,7 +524,13 @@ impl Grade {
             mix: number(&t["channelMix"])?,
             black: number(&t["black"])?,
             knee,
-            paper_strength: (t["shoulderMode"] == "paper").then_some(strength.clamp(-2.4, 0.95)),
+            shoulder_mode: match t["shoulderMode"].as_str() {
+                Some("paper") => ShoulderMode::Paper(strength.clamp(-2.4, 0.95)),
+                Some("densityR7") => ShoulderMode::DensityR7,
+                _ => ShoulderMode::Legacy,
+            },
+            paper_neutral: q["paperNeutral"] == true,
+            adaptive_70_blue: q["outputMapping"] == "adaptive70-blue",
             chroma: number(&q["chroma"])?,
             mono: q["mono"] == true,
             tints: serde_json::from_value(q["tints"].clone())?,
@@ -496,7 +571,16 @@ impl Grade {
             chroma += w * band.sat;
             lift += w * band.light;
         }
-        let l = (l + lift).clamp(0., 1.);
+        let exposure_light = l;
+        let density = matches!(self.shoulder_mode, ShoulderMode::DensityR7);
+        if density && lift > 0. {
+            let coverage = ease((norm / exposure_light.max(0.04) - 0.15) / 0.15);
+            let limit = 0.60 + 0.25 * ease((norm - 0.11) / 0.06);
+            lift *= (1. - limit * coverage)
+                * ease((exposure_light - 0.025) / 0.17)
+                * ease((1. - exposure_light) / 0.38);
+        }
+        let l = (exposure_light + lift).clamp(0., 1.);
         let chroma = chroma.clamp(0., 2.);
         let low = 1. - ease((l - 0.12) / 0.51);
         let high = ease((l - 0.55) / 0.42);
@@ -517,38 +601,70 @@ impl Grade {
             )
         };
 
-        let m = self.black + (1. - self.black) * l;
-        let e = (m - self.knee).max(0.);
-        let h = 1. - self.knee;
-        let shoulder = if let Some(strength) = self.paper_strength {
-            let u = (e / h).min(1.);
-            let shoulder = (m + strength * u * u * (1. - m)).clamp(0., 1.);
-            let white = 1. - shoulder;
-            let k = white / (white * white + 0.18 * (a * a + b * b) + 1e-12).sqrt();
+        let mut m = self.black + (1. - self.black) * l;
+        if density {
+            let c = a.hypot(b);
+            let toe = ease((m - 0.17) / 0.10) * (1. - ease((m - 0.31) / 0.13));
+            m -= 0.029 * toe * (1. - 0.60 * ease((c - 0.012) / 0.032));
+            let dye = ease((m - 0.14) / 0.10) * (1. - ease((m - 0.31) / 0.17));
+            let dye_scale = 1. + 0.49 * dye * ease((c - 0.004) / 0.020) * (1. - ease((c - 0.09) / 0.10));
+            a *= dye_scale;
+            b *= dye_scale;
+            let excess = (a.hypot(b) - 0.135).max(0.);
+            let sat_scale = (0.135 + excess / (1. + excess / 0.060)) / (0.135 + excess);
+            a *= sat_scale;
+            b *= sat_scale;
+            let turn = -0.075 * ease((norm - 0.10) / 0.07) * ease((a - 0.04) / 0.08);
+            let (ct, st) = (turn.cos(), turn.sin());
+            let (na, nb) = (ct * a - st * b, st * a + ct * b);
+            a = na;
+            b = nb;
+            b -= 0.011
+                * ease((exposure_light - 0.46) / 0.20)
+                * (1. - ease((exposure_light - 0.755) / 0.14))
+                * (1. - ease(norm / 0.095));
+        }
+        if self.paper_neutral {
+            let c = a.hypot(b);
+            let shadow = (1. - ease((m - 0.16) / 0.16)) * (1. - ease((c - 0.006) / 0.028));
+            let white = ease((m - 0.61) / 0.29) * (1. - ease((c - 0.024) / 0.075));
+            let k = (1. - 0.89 * shadow) * (1. - 0.68 * white);
             a *= k;
             b *= k;
-            shoulder
-        } else {
-            m - e + e * h / (h + e)
+        }
+        let e = (m - self.knee).max(0.);
+        let h = 1. - self.knee;
+        let shoulder = match self.shoulder_mode {
+            ShoulderMode::Paper(strength) => {
+                let u = (e / h).min(1.);
+                let shoulder = (m + strength * u * u * (1. - m)).clamp(0., 1.);
+                let white = 1. - shoulder;
+                let k = white / (white * white + 0.18 * (a * a + b * b) + 1e-12).sqrt();
+                a *= k;
+                b *= k;
+                shoulder
+            }
+            ShoulderMode::DensityR7 => {
+                let diffuse = 0.050 * (ease((m - 0.65) / 0.18) - ease((m - 0.83) / 0.14));
+                m - e + e * h / (h + e) - diffuse
+            }
+            ShoulderMode::Legacy => m - e + e * h / (h + e),
         };
-        let lms = [
-            shoulder + (0.3963377774 * a + 0.2158037573 * b),
-            shoulder + (-0.1055613458 * a - 0.0638541728 * b),
-            shoulder + (-0.0894841775 * a - 1.2914855480 * b),
-        ]
-        .map(|x| x * x * x);
         let n = shoulder * shoulder * shoulder;
-        let excursion = [
-            dot([4.0767416621, -3.3077115913, 0.2309699292], lms) - n,
-            dot([-1.2684380046, 2.6097574011, -0.3413193965], lms) - n,
-            dot([-0.0041960863, -0.7034186147, 1.7076147010], lms) - n,
-        ];
-        let [r, g, b] = excursion;
-        let ratio = (r.max(g).max(b) / (1. - n).max(1e-7)).max(-r.min(g).min(b) / n.max(1e-7));
+        let rgb = linear_from_lab(shoulder, a, b);
+        let excursion = [rgb[0] - n, rgb[1] - n, rgb[2] - n];
+        let [r, g, bl] = excursion;
+        let ratio = (r.max(g).max(bl) / (1. - n).max(1e-7)).max(-r.min(g).min(bl) / n.max(1e-7));
         let z = (ratio - 0.72).max(0.);
         let factor = 1. - z * z / ((0.28 + z) * ratio.max(1e-7));
-        excursion.map(|c| {
-            let v = (n + c * factor).clamp(0., 1.);
+        let base = excursion.map(|c| n + c * factor);
+        let result = if self.adaptive_70_blue {
+            adaptive_print(shoulder, a, b, rgb, base, ratio)
+        } else {
+            base
+        };
+        result.map(|c| {
+            let v = c.clamp(0., 1.);
             if v <= 0.0031308 {
                 12.92 * v
             } else {

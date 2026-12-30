@@ -10,7 +10,7 @@ fn bundled_masters() -> Result<()> {
         return Ok(());
     }
     let mut worst = 0;
-    for (pack, count) in [("Authentic", 5), ("Originals", 8)] {
+    for (pack, count) in [("Natural400", 2), ("Authentic", 5), ("Originals", 8)] {
         for slot in 1..=count {
             let dir = root.join(format!("{pack}/profiles/{slot:02}"));
             let profile = fs::read_to_string(dir.join("profile.json"))?;
@@ -82,6 +82,15 @@ fn defaults_clamping_and_channel_curves() -> Result<()> {
     profile["base"]["tone"]["channelMix"] = json!(0.8);
     profile["base"]["tone"]["channelShoulder"] = json!([1, 1.5, 1]);
     assert_ne!(paper, compile_lut(&profile.to_string(), sliders)?);
+    profile["base"]["tone"]["shoulderMode"] = json!("densityR7");
+    let density = compile_lut(&profile.to_string(), sliders)?;
+    assert_ne!(paper, density);
+    profile["base"]["paperNeutral"] = json!(true);
+    let neutral = compile_lut(&profile.to_string(), sliders)?;
+    assert_ne!(density, neutral);
+    profile["base"]["outputMapping"] = json!("adaptive70-blue");
+    let adaptive = compile_lut(&profile.to_string(), sliders)?;
+    assert_ne!(neutral, adaptive);
     Ok(())
 }
 
